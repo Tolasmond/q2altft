@@ -124,7 +124,8 @@
     border: 1px solid var(--border);
     border-radius: var(--radius);
     box-shadow: var(--shadow-sm);
-    overflow: hidden;
+    /* clip, not hidden, so the column headings can stick to the page */
+    overflow: clip;
   }
 
   .row {
@@ -145,7 +146,8 @@
     color: var(--text-3);
     font-weight: 600;
     position: sticky;
-    top: 0;
+    top: calc(var(--header-h, 0px) + var(--toolbar-h, 0px));
+    z-index: 1;
   }
 
   .row:not(.head):hover {

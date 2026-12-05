@@ -6,9 +6,15 @@
 
   const status = $derived(app.status);
   const host = $derived(status?.deviceUrl ? status.deviceUrl.replace(/^http:\/\//, "") : "");
+
+  // The toolbar pins itself just below the header, so it needs the header's height.
+  let height = $state(0);
+  $effect(() => {
+    document.documentElement.style.setProperty("--header-h", `${height}px`);
+  });
 </script>
 
-<header class="header">
+<header class="header" bind:offsetHeight={height}>
   <div class="inner">
     <a class="brand" href="#/" aria-label="Q2 Transfer home">
       <span class="mark" aria-hidden="true">

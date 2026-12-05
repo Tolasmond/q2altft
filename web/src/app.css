@@ -119,6 +119,11 @@ body {
   min-height: 100vh;
 }
 
+/* Keeps keyboard focus and scrolled-to rows out from under the pinned header and toolbar. */
+html {
+  scroll-padding-top: calc(var(--header-h, 0px) + var(--toolbar-h, 0px) + 8px);
+}
+
 button,
 input,
 select {

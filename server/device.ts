@@ -35,9 +35,22 @@ export class Semaphore {
   constructor(limit: number) {
     this.limit = limit;
   }
-  async run<T>(fn: () => Promise<T>): Promise<T> {
+  /** Runs `fn` when a slot is free. A cancelled signal stops the wait for a slot. */
+  async run<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     if (this.active >= this.limit) {
-      await new Promise<void>((resolve) => this.queue.push(resolve));
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => {
+          this.queue = this.queue.filter((x) => x !== go);
+          reject(new DeviceError("aborted", "Cancelled."));
+        };
+        const go = () => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        };
+        if (signal?.aborted) return reject(new DeviceError("aborted", "Cancelled."));
+        signal?.addEventListener("abort", onAbort, { once: true });
+        this.queue.push(go);
+      });
     }
     this.active++;
     try {
@@ -49,6 +62,28 @@ export class Semaphore {
   }
 }
 
+/**
+ * Runs tasks one at a time per key (here: a lower-cased device path, since the
+ * card is case-insensitive). Tasks with different keys run concurrently.
+ */
+export class KeyedLock {
+  private tails = new Map<string, Promise<void>>();
+  async run<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.tails.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const mine = new Promise<void>((resolve) => (release = resolve));
+    const tail = prev.then(() => mine);
+    this.tails.set(key, tail);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.tails.get(key) === tail) this.tails.delete(key);
+    }
+  }
+}
+
 interface RequestOptions {
   method: "GET" | "POST";
   path: string;
@@ -56,6 +91,8 @@ interface RequestOptions {
   body?: Buffer | Readable | AsyncIterable<Buffer>;
   idleTimeoutMs?: number;
   signal?: AbortSignal;
+  /** Called once the connection to the player is open (nothing reaches it before that). */
+  onConnect?: () => void;
 }
 
 const CONNECT_TIMEOUT = 5_000;
@@ -66,6 +103,7 @@ export class Q2Device {
   private getBaseUrl: () => string;
   private reads = new Semaphore(4);
   private writes = new Semaphore(1);
+  private targets = new KeyedLock();
 
   constructor(getBaseUrl: () => string) {
     this.getBaseUrl = getBaseUrl;
@@ -105,7 +143,11 @@ export class Q2Device {
 
       // Give up quickly when the player isn't on the network at all.
       req.on("socket", (socket) => {
-        if (!socket.connecting) return;
+        if (!socket.connecting) {
+          opts.onConnect?.();
+          return;
+        }
+        if (opts.onConnect) socket.once("connect", opts.onConnect);
         const timer = setTimeout(() => {
           req.destroy(new DeviceError("offline",
             `Can't reach the player at ${this.baseUrl}. Is Wi-Fi transfer turned on?`));
@@ -253,7 +295,7 @@ export class Q2Device {
    */
   async rawUpload(
     folder: string, name: string, body: Readable | AsyncIterable<Buffer>, size: number,
-    opts: { signal?: AbortSignal; onProgress?: (sent: number) => void } = {},
+    opts: { signal?: AbortSignal; onProgress?: (sent: number) => void; onConnect?: () => void } = {},
   ): Promise<void> {
     const dir = asFolder(folder);
     const boundary = "----q2altft" + Math.random().toString(16).slice(2);
@@ -289,6 +331,7 @@ export class Q2Device {
       body: multipart(),
       idleTimeoutMs: TRANSFER_IDLE_TIMEOUT,
       signal: opts.signal,
+      onConnect: opts.onConnect,
     });
     await this.readBody(res);
     if (res.statusCode !== 200) {
@@ -371,7 +414,9 @@ export class Q2Device {
   /**
    * Uploads a file safely: checks the type, creates the folder, refuses to
    * overwrite unless asked, sends exactly one file, then verifies the size.
-   * If the upload fails or is cancelled, any partial file is removed.
+   * If the upload fails or is cancelled after it reached the player, the
+   * partial file is removed. Uploads to the same path run one at a time, so the
+   * "does it exist?" check can't be raced by another upload.
    */
   async uploadFile(
     folder: string, name: string, body: Readable | AsyncIterable<Buffer>, size: number,
@@ -382,38 +427,48 @@ export class Q2Device {
       throw new DeviceError("unsupported",
         `The player doesn't accept ${extOf(name) ? "." + extOf(name).toLowerCase() : "extension-less"} files.`);
     }
-    await this.mkdirp(dir);
     const target = join(dir, name);
-    const existing = await this.stat(target);
-    if (existing) {
-      if (existing.type === "folder") {
-        throw new DeviceError("conflict", `A folder named "${existing.name}" already exists here.`);
+    return this.targets.run(target.toLowerCase(), async () => {
+      await this.mkdirp(dir);
+      const existing = await this.stat(target);
+      if (existing) {
+        if (existing.type === "folder") {
+          throw new DeviceError("conflict", `A folder named "${existing.name}" already exists here.`);
+        }
+        if (!opts.overwrite) throw new DeviceError("conflict", `"${existing.name}" already exists here.`);
       }
-      if (!opts.overwrite) throw new DeviceError("conflict", `"${existing.name}" already exists here.`);
-      if (existing.name !== name) {
-        // Same name in different case: the device would write into the existing file
-        // under its old name. Remove it first so the new name sticks.
-        await this.rawDelete(existing.path);
+      // Same name in different case: the device would write into the existing
+      // file under its old name, so it has to go first for the new name to stick.
+      const caseVariant = existing && existing.name !== name ? existing.path : null;
+
+      // Until the connection is open, nothing on the card has changed: a failure
+      // before that (offline, cancelled while queued) must not delete anything.
+      let touched = false;
+      try {
+        await this.writes.run(async () => {
+          if (opts.signal?.aborted) throw new DeviceError("aborted", "Cancelled.");
+          if (caseVariant) {
+            touched = true;
+            await this.postForm("/delete", { path: caseVariant }); // already holding the write lock
+          }
+          await this.rawUpload(dir, name, body, size, { ...opts, onConnect: () => (touched = true) });
+        }, opts.signal);
+      } catch (err) {
+        if (touched) await this.removeQuietly(target);
+        throw err;
       }
-    }
 
-    try {
-      await this.writes.run(() => this.rawUpload(dir, name, body, size, opts));
-    } catch (err) {
-      await this.removeQuietly(target);
-      throw err;
-    }
-
-    const result = await this.stat(target);
-    if (!result || result.type !== "file") {
-      throw new DeviceError("verify-failed", `The player didn't save "${name}".`);
-    }
-    if (result.size !== size) {
-      await this.removeQuietly(target);
-      throw new DeviceError("verify-failed",
-        `"${name}" arrived incomplete (${result.size} of ${size} bytes), so it was removed.`);
-    }
-    return result;
+      const result = await this.stat(target);
+      if (!result || result.type !== "file") {
+        throw new DeviceError("verify-failed", `The player didn't save "${name}".`);
+      }
+      if (result.size !== size) {
+        await this.removeQuietly(target);
+        throw new DeviceError("verify-failed",
+          `"${name}" arrived incomplete (${result.size} of ${size} bytes), so it was removed.`);
+      }
+      return result;
+    });
   }
 
   async remove(path: string): Promise<void> {

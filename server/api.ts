@@ -126,6 +126,16 @@ export function createApp(device: Q2Device, opts: Options, deps: { finder?: Artw
     void search.refresh(folders, deep);
   };
   const jobs = new JobManager(device, changed);
+  // Writes in progress outside jobs (uploads, deletes, new folders, covers).
+  let activeWrites = 0;
+  const writing = async <T>(fn: () => Promise<T>): Promise<T> => {
+    activeWrites++;
+    try {
+      return await fn();
+    } finally {
+      activeWrites--;
+    }
+  };
   const requireDevice = () => {
     if (!device.baseUrl) throw new HttpError(503, "not-configured", "Enter your player's address first.");
   };
@@ -151,17 +161,24 @@ export function createApp(device: Q2Device, opts: Options, deps: { finder?: Artw
 
     "PUT /api/config": async (req, res) => {
       const body = await readJson(req);
-      if (typeof body.onlineArtwork === "boolean") {
-        opts.onlineArtwork = body.onlineArtwork;
-        saveConfig({ onlineArtwork: body.onlineArtwork });
-      }
+      let url: string | undefined;
       if (body.deviceUrl !== undefined) {
-        let url: string;
         try {
           url = normalizeDeviceUrl(str(body.deviceUrl, "deviceUrl"));
         } catch (err) {
           throw new HttpError(400, "bad-address", messageOf(err));
         }
+        // A move or upload half-way through would carry on with the new player.
+        if (url !== opts.deviceUrl && (activeWrites > 0 || jobs.list().some((j) => j.status === "running"))) {
+          throw new HttpError(409, "busy",
+            "Files are still being uploaded, moved or deleted. Wait for that to finish before changing the player's address.");
+        }
+      }
+      if (typeof body.onlineArtwork === "boolean") {
+        opts.onlineArtwork = body.onlineArtwork;
+        saveConfig({ onlineArtwork: body.onlineArtwork });
+      }
+      if (url !== undefined) {
         if (url !== opts.deviceUrl) {
           search.reset();
           scanner.reset();
@@ -274,7 +291,7 @@ export function createApp(device: Q2Device, opts: Options, deps: { finder?: Artw
         if (!res.writableFinished) ac.abort();
       });
       try {
-        const entry = await device.uploadFile(folder, name, req, size, { overwrite, signal: ac.signal });
+        const entry = await writing(() => device.uploadFile(folder, name, req, size, { overwrite, signal: ac.signal }));
         changed([folder]);
         sendJson(res, 201, { entry });
       } catch (err) {
@@ -288,7 +305,7 @@ export function createApp(device: Q2Device, opts: Options, deps: { finder?: Artw
       const body = await readJson(req);
       const parent = asFolder(str(body.parent, "parent"));
       const name = validateName(str(body.name, "name"));
-      const created = await device.createFolder(parent, name);
+      const created = await writing(() => device.createFolder(parent, name));
       changed([parent]);
       sendJson(res, 201, { path: created });
     },
@@ -299,16 +316,19 @@ export function createApp(device: Q2Device, opts: Options, deps: { finder?: Artw
       const paths = Array.isArray(body.paths) ? body.paths.filter((p): p is string => typeof p === "string") : [];
       if (!paths.length) throw new HttpError(400, "bad-request", "Nothing to delete.");
       const results: { path: string; ok: boolean; error?: string }[] = [];
-      for (const p of paths) {
-        try {
-          const n = normalize(p);
-          if (n === ROOT) throw new PathError("The card root can't be deleted.");
-          await device.remove(n);
-          results.push({ path: p, ok: true });
-        } catch (err) {
-          results.push({ path: p, ok: false, error: messageOf(err) });
+      await writing(async () => {
+        for (const p of paths) {
+          try {
+            const n = normalize(p);
+            if (n === ROOT) throw new PathError("The card root can't be deleted.");
+            if (jobs.isBusy(n)) throw new DeviceError("conflict", `"${baseName(n)}" is being moved right now.`);
+            await device.remove(n);
+            results.push({ path: p, ok: true });
+          } catch (err) {
+            results.push({ path: p, ok: false, error: messageOf(err) });
+          }
         }
-      }
+      });
       changed([...new Set(paths.map((p) => {
         try { return parentOf(p); } catch { return ROOT; }
       }))]);
@@ -388,12 +408,14 @@ export function createApp(device: Q2Device, opts: Options, deps: { finder?: Artw
       const replace = url.searchParams.get("replace") === "1";
       const data = await readBody(req, MAX_COVER_BYTES);
       checkCoverJpeg(data);
-      const entries = await device.list(folder);
-      const existing = entries.find((e) => e.type === "file" && /\.(jpe?g|png)$/i.test(e.name) && !e.name.startsWith("."));
-      if (existing && !replace) {
-        throw new HttpError(409, "conflict", `This folder already has a cover image (${existing.name}).`, { existing: existing.name });
-      }
-      const entry = await device.uploadFile(folder, COVER_NAME, Readable.from([data]), data.length, { overwrite: true });
+      const entry = await writing(async () => {
+        const entries = await device.list(folder);
+        const existing = entries.find((e) => e.type === "file" && /\.(jpe?g|png)$/i.test(e.name) && !e.name.startsWith("."));
+        if (existing && !replace) {
+          throw new HttpError(409, "conflict", `This folder already has a cover image (${existing.name}).`, { existing: existing.name });
+        }
+        return device.uploadFile(folder, COVER_NAME, Readable.from([data]), data.length, { overwrite: true });
+      });
       changed([folder]);
       scanner.markSaved(folder);
       sendJson(res, 201, { entry });

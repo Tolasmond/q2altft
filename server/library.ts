@@ -138,6 +138,12 @@ export class SearchIndex {
    * their whole subtree re-read.
    */
   async refresh(folders: string[], deep: string[] = []): Promise<void> {
+    if (this.building) {
+      // The crawl may already have read these folders: re-read them once it's done.
+      const gen = this.generation;
+      await this.building;
+      if (gen !== this.generation) return;
+    }
     if (this.status.state !== "ready") return;
     for (const d of deep) {
       const dir = asFolder(d);
@@ -270,6 +276,8 @@ export class CoverCache {
   private cache = new Map<string, Cover | null>(); // insertion order = LRU order
   private bytes = 0;
   private pending = new Map<string, Promise<Cover | null>>();
+  /** Bumped on every invalidate, so loads that started before it aren't cached. */
+  private generation = 0;
 
   constructor(device: Q2Device) {
     this.device = device;
@@ -284,13 +292,16 @@ export class CoverCache {
       this.cache.set(key, hit);
       return hit;
     }
+    const gen = this.generation;
     let p = this.pending.get(key);
     if (!p) {
-      p = this.load(asFolder(folder), 1).finally(() => this.pending.delete(key));
-      this.pending.set(key, p);
+      const load: Promise<Cover | null> = this.load(asFolder(folder), 1).finally(() => {
+        if (this.pending.get(key) === load) this.pending.delete(key);
+      });
+      this.pending.set(key, (p = load));
     }
     const cover = await p;
-    this.store(key, cover);
+    if (gen === this.generation) this.store(key, cover);
     return cover;
   }
 
@@ -329,6 +340,8 @@ export class CoverCache {
 
   /** Forget covers for these folders and their ancestors (an artist tile may show an album's cover). */
   invalidate(paths: string[]) {
+    this.generation++;
+    this.pending.clear();
     for (const p of paths) {
       const lower = asFolder(p).toLowerCase();
       for (const [key, val] of [...this.cache]) {

@@ -88,6 +88,18 @@ function decodeText(data: Buffer): string[] {
   return s.split("\0").map((x) => x.trim()).filter(Boolean);
 }
 
+/** Undoes ID3 "unsynchronisation": every 0xFF 0x00 pair was written for a 0xFF. */
+function unsync(b: Buffer): Buffer {
+  if (!b.includes(0xff)) return b;
+  const out = Buffer.alloc(b.length);
+  let n = 0;
+  for (let i = 0; i < b.length; i++) {
+    out[n++] = b[i];
+    if (b[i] === 0xff && b[i + 1] === 0x00) i++;
+  }
+  return out.subarray(0, n);
+}
+
 async function readId3(r: ByteReader): Promise<TrackInfo> {
   await r.ensure(10);
   const h = r.buf;
@@ -96,9 +108,12 @@ async function readId3(r: ByteReader): Promise<TrackInfo> {
   const size = synchsafe(h, 6);
   const end = 10 + size;
   const complete = await r.ensure(end);
-  const b = r.buf.subarray(0, Math.min(end, r.buf.length));
+  let b: Buffer = r.buf.subarray(0, Math.min(end, r.buf.length));
   const info: TrackInfo = { embeddedArt: false };
   if (ver < 2 || ver > 4) return { embeddedArt: null };
+  // v2.2/v2.3 unsynchronise the whole tag (frame sizes count the decoded bytes);
+  // v2.4 does it per frame, below.
+  if (flags & 0x80 && ver < 4) b = Buffer.concat([b.subarray(0, 10), unsync(b.subarray(10))]);
 
   let pos = 10;
   if (flags & 0x40) {
@@ -121,7 +136,16 @@ async function readId3(r: ByteReader): Promise<TrackInfo> {
       // Cut off by the cap. A picture frame that started is still a picture.
       break;
     }
-    const data = b.subarray(dataStart, dataStart + len);
+    let data: Buffer = b.subarray(dataStart, dataStart + len);
+    pos = dataStart + len;
+    // Frame format flags: compressed or encrypted frames can't be read here.
+    const fmt = v22 ? 0 : b[dataStart - 1];
+    if (ver === 3 && fmt & 0xc0) continue;
+    if (ver === 4) {
+      if (fmt & 0x0c) continue;
+      if (fmt & 0x01) data = data.subarray(4); // data length indicator
+      if (fmt & 0x02 || flags & 0x80) data = unsync(data);
+    }
     if (id === names.artist) info.artist ??= decodeText(data)[0];
     else if (id === names.albumArtist) info.albumArtist ??= decodeText(data)[0];
     else if (id === names.album) info.album ??= decodeText(data)[0];
@@ -131,7 +155,6 @@ async function readId3(r: ByteReader): Promise<TrackInfo> {
       if (d === "musicbrainz release group id") info.mbReleaseGroupId = value;
       else if (d === "musicbrainz album id") info.mbReleaseId = value;
     }
-    pos = dataStart + len;
   }
   if (!complete && !info.embeddedArt) info.embeddedArt = null;
   return clean(info);
@@ -152,7 +175,11 @@ async function readFlac(r: ByteReader): Promise<TrackInfo> {
     const len = r.buf.readUIntBE(pos + 1, 3);
     if (type === 6) info.embeddedArt = true;
     if (type === 4) {
-      if (!(await r.ensure(pos + 4 + len))) break;
+      if (!(await r.ensure(pos + 4 + len))) {
+        // Cut off by the cap: a picture block may still follow.
+        info.embeddedArt = info.embeddedArt || null;
+        break;
+      }
       readVorbisComments(r.buf.subarray(pos + 4, pos + 4 + len), info);
     }
     if (head & 0x80) break; // last metadata block

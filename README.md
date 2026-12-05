@@ -16,7 +16,7 @@ gives you a modern file manager in your browser:
 - Add missing album covers: find every album without one, look covers up on
   MusicBrainz and iTunes, review them and save them in one go, or use your
   own image
-- Preview tracks in the browser (MP3, FLAC, WAV, OGG, M4A, AAC, AIFF)
+- Preview tracks in the browser (MP3, FLAC, WAV, OGG, OPUS, M4A, AAC, AIFF)
 - Light and dark mode, keyboard shortcuts
 
 ![Album art grid](docs/screenshot-grid.png)

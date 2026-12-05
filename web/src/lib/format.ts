@@ -1,5 +1,5 @@
 export const SUPPORTED = {
-  audio: ["ISO", "DFF", "DSF", "APE", "FLAC", "AIF", "AIFF", "WAV", "M4A", "AAC", "MP2", "AC3", "DTS", "MP3", "OGG", "WMA"],
+  audio: ["ISO", "DFF", "DSF", "APE", "FLAC", "AIF", "AIFF", "WAV", "M4A", "AAC", "MP2", "AC3", "DTS", "MP3", "OGG", "OPUS", "WMA"],
   playlist: ["CUE", "M3U", "M3U8"],
   image: ["PNG", "JPG", "JPEG"],
   lyrics: ["LRC"],
@@ -33,7 +33,7 @@ export function isJunk(name: string): boolean {
 }
 
 const PLAYABLE: Record<string, string> = {
-  MP3: "audio/mpeg", FLAC: "audio/flac", WAV: "audio/wav", OGG: "audio/ogg", M4A: "audio/mp4", AAC: "audio/aac",
+  MP3: "audio/mpeg", FLAC: "audio/flac", WAV: "audio/wav", OGG: "audio/ogg", OPUS: 'audio/ogg; codecs="opus"', M4A: "audio/mp4", AAC: "audio/aac",
   AIF: "audio/aiff", AIFF: "audio/aiff",
 };
 let probe: HTMLAudioElement | null = null;

@@ -5,7 +5,7 @@ export const ROOT = "/mnt/mmc/";
 
 export const AUDIO_TYPES = [
   "ISO", "DFF", "DSF", "APE", "FLAC", "AIF", "AIFF", "WAV", "M4A", "AAC",
-  "MP2", "AC3", "DTS", "MP3", "OGG", "WMA",
+  "MP2", "AC3", "DTS", "MP3", "OGG", "OPUS", "WMA",
 ];
 export const PLAYLIST_TYPES = ["CUE", "M3U", "M3U8"];
 export const IMAGE_TYPES = ["PNG", "JPG", "JPEG"];

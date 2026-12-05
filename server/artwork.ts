@@ -94,7 +94,8 @@ function compact(s: string): string {
     .replace(/^the\s+/, "")
     // "Vol. 1" and "Volume 1" are the same; the numbers are compared separately.
     .replace(/\bvol(?:ume)?\b\.?/g, "")
-    .replace(/[^a-z0-9]+/g, "");
+    // Keep letters and digits of every script, so "東京事変" isn't reduced to "".
+    .replace(/[^\p{L}\p{N}]+/gu, "");
 }
 
 function bigrams(s: string): Map<string, number> {
@@ -125,7 +126,7 @@ const VERSION_WORDS = ["live", "remix", "remixes", "acoustic", "demo", "demos", 
 
 const words = (s: string) => new Set(compactWords(s));
 function compactWords(s: string): string[] {
-  return s.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  return s.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
 }
 
 /** Similarity of two names, ignoring case, accents, punctuation and edition notes like "(Remastered)". */
@@ -165,10 +166,12 @@ export function matchConfidence(q: AlbumQuery, artist: string, album: string): n
     // Nothing to check the album name against: never certain.
     confidence = Math.min(albumSim * 0.8, 0.7);
   } else {
+    const qa = compact(q.artist);
+    const ra = compact(artist);
     const artistSim = Math.max(
       nameSimilarity(q.artist, artist),
-      // "Paul McCartney" vs "Paul McCartney & Wings"
-      compact(artist).includes(compact(q.artist)) || compact(q.artist).includes(compact(artist)) ? 0.9 : 0,
+      // "Paul McCartney" vs "Paul McCartney & Wings" (an empty name contains nothing)
+      qa && ra && (ra.includes(qa) || qa.includes(ra)) ? 0.9 : 0,
     );
     // For compilations, "Various Artists" matches thousands of albums, so the
     // album name has to carry the match.
@@ -195,11 +198,16 @@ export function matchConfidence(q: AlbumQuery, artist: string, album: string): n
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(new ArtworkError("unavailable", "Cancelled."));
-    const t = setTimeout(resolve, ms);
-    signal?.addEventListener("abort", () => {
+    const onAbort = () => {
       clearTimeout(t);
       reject(new ArtworkError("unavailable", "Cancelled."));
-    }, { once: true });
+    };
+    const t = setTimeout(() => {
+      // A scan reuses one signal for hundreds of waits: don't leave listeners behind.
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
 
@@ -214,15 +222,7 @@ export class RateLimiter {
     const now = Date.now();
     const at = Math.max(now, this.next);
     this.next = at + this.interval;
-    if (at > now) {
-      await new Promise<void>((resolve, reject) => {
-        const t = setTimeout(resolve, at - now);
-        signal?.addEventListener("abort", () => {
-          clearTimeout(t);
-          reject(new ArtworkError("unavailable", "Cancelled."));
-        }, { once: true });
-      });
-    }
+    if (at > now) await sleep(at - now, signal);
   }
 }
 

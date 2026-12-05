@@ -223,3 +223,71 @@ test("search doesn't show files that a move took out of a folder that still exis
   const body = await json(await fetch(`${base}/api/search?q=mirage`));
   assert.deepEqual(body.results.map((e: { path: string }) => e.path), ["/mnt/mmc/Mono/Salt 2/01 Mirage.flac"]);
 });
+
+test("while a move runs: its files can't be deleted and the player address can't change", async () => {
+  fake.write("Move/Me/01.mp3", "1");
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  let uploading!: () => void;
+  const started = new Promise<void>((r) => (uploading = r));
+  fake.onUpload = () => {
+    uploading();
+    return held;
+  };
+  try {
+    let r = await fetch(`${base}/api/move`, {
+      method: "POST", headers: H, body: JSON.stringify({ from: "/mnt/mmc/Move/Me/", newName: "Moved" }),
+    });
+    assert.equal(r.status, 202);
+    const { job } = await json(r);
+    await started;
+
+    r = await fetch(`${base}/api/delete`, { method: "POST", headers: H, body: JSON.stringify({ paths: ["/mnt/mmc/Move/Me/01.mp3"] }) });
+    const del = await json(r);
+    assert.equal(del.results[0].ok, false);
+    assert.match(del.results[0].error, /being moved/);
+
+    // Refused before anything is saved, so config.json isn't touched.
+    r = await fetch(`${base}/api/config`, { method: "PUT", headers: H, body: JSON.stringify({ deviceUrl: "192.168.250.250:8888" }) });
+    assert.equal(r.status, 409);
+    assert.equal((await json(r)).error.code, "busy");
+
+    release();
+    for (let i = 0; i < 200; i++) {
+      const s = (await json(await fetch(`${base}/api/jobs/${job.id}`))).job;
+      if (s.status !== "running") {
+        assert.equal(s.status, "done", s.error ?? "");
+        break;
+      }
+      await new Promise((res) => setTimeout(res, 10));
+    }
+    assert.equal(fake.read("Move/Moved/01.mp3")?.toString(), "1");
+  } finally {
+    release();
+    fake.onUpload = null;
+  }
+});
+
+test("while an upload runs, the player address can't change", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  let uploading!: () => void;
+  const started = new Promise<void>((r) => (uploading = r));
+  fake.onUpload = () => {
+    uploading();
+    return held;
+  };
+  try {
+    const upload = fetch(`${base}/api/upload?folder=${q("/mnt/mmc/Up/")}&name=a.mp3`, {
+      method: "PUT", headers: { "X-Q2altft": "1" }, body: "abc",
+    });
+    await started;
+    const r = await fetch(`${base}/api/config`, { method: "PUT", headers: H, body: JSON.stringify({ deviceUrl: "192.168.250.250:8888" }) });
+    assert.equal(r.status, 409);
+    release();
+    assert.equal((await upload).status, 201);
+  } finally {
+    release();
+    fake.onUpload = null;
+  }
+});

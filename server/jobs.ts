@@ -42,6 +42,9 @@ export class UnsupportedFilesError extends Error {
   }
 }
 
+/** What the source looked like when the copy started, by relative path ("" for a single file). */
+type Snapshot = Map<string, { type: Entry["type"]; size: number | null; mtime: number }>;
+
 interface Plan {
   src: Entry;
   from: string; // normalized, no trailing slash
@@ -50,6 +53,7 @@ interface Plan {
   files: { rel: string; size: number }[]; // supported files to copy (relative)
   leftBehind: string[]; // relative paths of unsupported files
   caseOnly: boolean;
+  snapshot: Snapshot;
 }
 
 /** Called after a job: folders to re-read shallowly, and folders to re-read entirely. */
@@ -73,6 +77,12 @@ export class JobManager {
     return [...this.jobs.values()].map((j) => j.state);
   }
 
+  /** Whether a running move involves this path (as its source or destination, or inside either). */
+  isBusy(p: string): boolean {
+    return [...this.jobs.values()].some((j) => j.state.status === "running"
+      && [j.state.from, j.state.to].some((q) => isWithin(p, q) || isWithin(q, p)));
+  }
+
   cancel(id: string): boolean {
     const job = this.jobs.get(id);
     if (!job || job.state.status !== "running") return false;
@@ -86,6 +96,10 @@ export class JobManager {
    */
   async startMove(fromInput: string, toInput: string, force: boolean): Promise<JobState> {
     const plan = await this.plan(fromInput, toInput, force);
+    // Two moves into (or out of) the same place would trip over each other.
+    if (this.isBusy(plan.from) || this.isBusy(plan.to)) {
+      throw new DeviceError("conflict", "Another move involving this location is still running. Wait for it to finish.");
+    }
     const abort = new AbortController();
     const state: JobState = {
       id: randomUUID(),
@@ -154,6 +168,7 @@ export class JobManager {
       }
       return {
         src, from, to, folders: [], files: [{ rel: "", size: src.size ?? 0 }], leftBehind: [], caseOnly,
+        snapshot: snapshotOf([src], src.path),
       };
     }
 
@@ -173,7 +188,7 @@ export class JobManager {
       throw new DeviceError("unsupported",
         "This folder contains files the player won't accept as uploads, so it can't be renamed by changing letter case alone. Rename it to a different name instead.");
     }
-    return { src, from, to, folders, files, leftBehind, caseOnly };
+    return { src, from, to, folders, files, leftBehind, caseOnly, snapshot: snapshotOf(tree, base) };
   }
 
   private async run(plan: Plan, state: JobState, signal: AbortSignal) {
@@ -181,6 +196,7 @@ export class JobManager {
     const changed = new Set<string>([parentOf(plan.from), parentOf(plan.to)]);
     let final: JobState["status"] = "failed";
     let error: string | null = null;
+    let parked: string | null = null; // the temporary name, once the files are only there
     try {
       if (plan.caseOnly) {
         // The card's filesystem is case-insensitive, so "abc" -> "ABC" has to go via
@@ -188,19 +204,20 @@ export class JobManager {
         const ext = plan.src.type === "file" ? "." + extOf(plan.src.name).toLowerCase() : "";
         const stem = plan.src.type === "file" ? baseName(plan.to).slice(0, -ext.length) : baseName(plan.to);
         const mid = join(parentOf(plan.to), `${stem}.q2altft-${Date.now().toString(36)}${ext}`);
-        await this.copyAndDelete({ ...plan, to: mid }, plan.from, mid, state, signal, tmp);
-        try {
-          await this.copyAndDelete(plan, mid, plan.to, state, signal, tmp);
-        } catch (err) {
-          throw new Error(`${messageOf(err)} Your files are safe under the temporary name "${baseName(mid)}".`);
-        }
+        await this.copyAndDelete(plan, plan.from, mid, state, signal, tmp, plan.snapshot);
+        parked = mid;
+        await this.copyAndDelete(plan, mid, plan.to, state, signal, tmp);
+        parked = null;
       } else {
-        await this.copyAndDelete(plan, plan.from, plan.to, state, signal, tmp);
+        await this.copyAndDelete(plan, plan.from, plan.to, state, signal, tmp, plan.snapshot);
       }
       final = "done";
     } catch (err) {
       final = signal.aborted ? "cancelled" : "failed";
       error = signal.aborted ? null : messageOf(err);
+      if (parked) {
+        error = `${error ?? "Cancelled."} Your files are safe under the temporary name "${baseName(parked)}".`;
+      }
     } finally {
       await fsp.rm(tmp, { recursive: true, force: true }).catch(() => {});
       // The source folder may still exist (unsupported files left behind), so re-read it fully.
@@ -213,17 +230,41 @@ export class JobManager {
     }
   }
 
-  /** Copies plan's tree from `from` to `to`, verifies it, then deletes the source. */
+  /** What's at `from` now, as a snapshot. */
+  private async snapshot(from: string, isFolder: boolean): Promise<Snapshot> {
+    if (isFolder) return snapshotOf(await this.device.walk(from), asFolder(from));
+    const e = await this.device.stat(from);
+    if (!e) throw new DeviceError("not-found", `"${baseName(from)}" doesn't exist on the player any more.`);
+    return snapshotOf([e], e.path);
+  }
+
+  /**
+   * Copies plan's tree from `from` to `to`, verifies it, then deletes the source.
+   * On failure or cancel, removes only what this copy created.
+   */
   private async copyAndDelete(
-    plan: Plan, from: string, to: string, state: JobState, signal: AbortSignal, tmp: string,
+    plan: Plan, from: string, to: string, state: JobState, signal: AbortSignal, tmp: string, snapshot?: Snapshot,
   ) {
     const isFolder = plan.src.type === "folder";
+    const taken = await this.device.stat(to);
+    if (taken) throw new DeviceError("conflict", `"${taken.name}" already exists in the destination folder.`);
+    const before = snapshot ?? (await this.snapshot(from, isFolder));
+
+    const createdFolders: string[] = [];
+    const createdFiles: string[] = [];
+    const rollback = async () => {
+      for (const f of [...createdFiles].reverse()) await this.device.removeQuietly(f);
+      // Folders only if nothing else was put in them meanwhile.
+      for (const d of [...createdFolders].reverse()) await this.removeIfEmpty(d);
+    };
+
     try {
       if (isFolder) {
-        await this.device.mkdirp(to);
-        for (const rel of plan.folders) {
+        for (const rel of ["", ...plan.folders]) {
           throwIfAborted(signal);
-          await this.device.mkdirp(join(to, rel));
+          const dir = rel ? join(to, rel) : to;
+          await this.device.mkdirp(dir);
+          createdFolders.push(dir);
         }
       }
       for (const f of plan.files) {
@@ -231,32 +272,46 @@ export class JobManager {
         const srcFile = isFolder ? join(from, f.rel) : from;
         const dstFile = isFolder ? join(to, f.rel) : to;
         await this.copyFile(srcFile, dstFile, f.size, state, signal, tmp);
+        createdFiles.push(dstFile);
         state.doneFiles++;
       }
+      throwIfAborted(signal);
     } catch (err) {
-      // Roll back: the destination didn't exist before we started.
-      await this.device.removeQuietly(to);
+      await rollback();
       throw err;
     }
 
     // Everything arrived intact; now remove the original. First make sure nothing
-    // was added to the source while we were copying, so we never delete something
-    // that wasn't copied.
+    // in the source was added or changed while we were copying, so we never
+    // delete something that wasn't copied.
     state.currentFile = null;
-    if (isFolder) {
-      const base = asFolder(from);
-      const known = new Set([...plan.files.map((f) => f.rel), ...plan.leftBehind, ...plan.folders]);
-      const now = await this.device.walk(from);
-      const extra = now.map((e) => e.path.slice(base.length).replace(/\/$/, "")).filter((r) => !known.has(r));
-      if (extra.length) {
-        throw new Error(
-          `"${baseName(from)}" changed while it was being copied, so the original was kept. Both copies are on the player now.`);
-      }
+    const now = await this.snapshot(from, isFolder);
+    const differs = [...now].some(([rel, e]) => {
+      const was = before.get(rel);
+      if (!was || was.type !== e.type) return true;
+      return e.type === "file" && (was.size !== e.size || was.mtime !== e.mtime);
+    });
+    if (differs) {
+      throw new Error(
+        `"${baseName(from)}" changed while it was being copied, so the original was kept. Both copies are on the player now.`);
+    }
+    // Last chance to cancel: once deleting starts, the move is committed.
+    if (signal.aborted) {
+      await rollback();
+      throwIfAborted(signal);
     }
     if (plan.leftBehind.length) {
       for (const f of plan.files) await this.device.remove(join(from, f.rel));
     } else {
       await this.device.remove(from);
+    }
+  }
+
+  private async removeIfEmpty(dir: string) {
+    try {
+      if (!(await this.device.list(dir)).length) await this.device.removeQuietly(dir);
+    } catch {
+      /* best effort */
     }
   }
 
@@ -281,17 +336,36 @@ export class JobManager {
         throw new DeviceError("verify-failed",
           `Downloading "${baseName(srcFile)}" stopped early (${got} of ${size} bytes).`);
       }
-      await this.device.uploadFile(parentOf(dstFile), baseName(dstFile), fs.createReadStream(local), size, {
-        signal,
-        onProgress: (sent) => {
-          state.doneBytes = before + size + sent;
-        },
-      });
+      const body = fs.createReadStream(local);
+      try {
+        await this.device.uploadFile(parentOf(dstFile), baseName(dstFile), body, size, {
+          signal,
+          onProgress: (sent) => {
+            state.doneBytes = before + size + sent;
+          },
+        });
+      } finally {
+        // An upload that failed early may not have read the file at all; close it
+        // so it can be deleted (Windows won't delete an open file).
+        if (!body.closed) {
+          const closed = new Promise((resolve) => body.once("close", resolve));
+          body.destroy();
+          await closed;
+        }
+      }
       state.doneBytes = before + size * 2;
     } finally {
       await fsp.rm(local, { force: true }).catch(() => {});
     }
   }
+}
+
+function snapshotOf(entries: Entry[], base: string): Snapshot {
+  const m: Snapshot = new Map();
+  for (const e of entries) {
+    m.set(e.path.slice(base.length).replace(/\/$/, ""), { type: e.type, size: e.size, mtime: e.mtime });
+  }
+  return m;
 }
 
 function throwIfAborted(signal: AbortSignal) {

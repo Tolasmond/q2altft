@@ -290,6 +290,8 @@ class Activity {
       return true;
     }
     if (final.status === "failed") toasts.show("error", `Couldn't move “${entry.name}”`, final.error ?? "");
+    // A cancelled case-only rename can leave the files under a temporary name: say where.
+    else if (final.status === "cancelled" && final.error) toasts.show("warning", `Renaming “${entry.name}” was cancelled`, final.error);
     return false;
   }
 

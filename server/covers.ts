@@ -26,7 +26,8 @@ const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "bas
 const tagCache = new Map<string, TrackInfo>();
 
 async function trackInfo(device: Q2Device, track: Entry, signal?: AbortSignal): Promise<TrackInfo> {
-  const key = `${track.path}|${track.size}|${track.mtime}`;
+  // The same path can hold a different file on another player.
+  const key = `${device.baseUrl}|${track.path}|${track.size}|${track.mtime}`;
   const hit = tagCache.get(key);
   if (hit) return hit;
   let info: TrackInfo = { embeddedArt: null };
@@ -166,15 +167,17 @@ export class CoverScanner {
   }
 
   private async run(signal: AbortSignal) {
+    // A newer scan replaces this.s; this run keeps writing only to its own state.
+    const s = this.s;
     await this.index.whenReady();
     if (signal.aborted) return;
     const folders = this.index.albumFolders().sort((a, b) => collator.compare(a.folder, b.folder));
-    this.s.albumCount = folders.length;
+    s.albumCount = folders.length;
     const missing = folders.filter((f) => !f.hasImage);
 
     // Read each album's first track (tags and embedded art), a few at a time.
-    this.s.state = "reading";
-    this.s.total = missing.length;
+    s.state = "reading";
+    s.total = missing.length;
     const albums: (ScanAlbum | null)[] = new Array(missing.length).fill(null);
     let next = 0;
     const worker = async () => {
@@ -183,6 +186,7 @@ export class CoverScanner {
         try {
           // Re-list: the index may be older than the card.
           const info = await describeAlbum(this.device, missing[i].folder, { signal });
+          if (signal.aborted) return;
           if (!info.cover) {
             albums[i] = { ...info, status: info.embeddedArt ? "skipped" : "waiting", candidates: [] };
           }
@@ -194,60 +198,97 @@ export class CoverScanner {
             status: "error", candidates: [], error: (err as Error).message,
           };
         }
-        this.s.done++;
-        this.s.albums = albums.filter((a): a is ScanAlbum => a !== null);
+        s.done++;
+        s.albums = albums.filter((a): a is ScanAlbum => a !== null);
       }
     };
     await Promise.all([worker(), worker(), worker()]);
     if (signal.aborted) return;
-    this.s.albums = albums.filter((a): a is ScanAlbum => a !== null);
+    s.albums = albums.filter((a): a is ScanAlbum => a !== null);
 
     // Look each one up online (rate-limited by the finder).
-    const todo = this.s.albums.filter((a) => a.status === "waiting");
-    this.s.state = "searching";
-    this.s.done = 0;
-    this.s.total = this.s.online ? todo.length : 0;
-    if (this.s.online) {
+    const todo = s.albums.filter((a) => a.status === "waiting");
+    s.state = "searching";
+    s.done = 0;
+    s.total = s.online ? todo.length : 0;
+    if (s.online) {
+      // Turning lookup off in Settings stops the scan from going online.
+      const stillOnline = () => {
+        if (this.online()) return true;
+        s.online = false;
+        for (const a of todo) if (a.status === "searching") a.status = "waiting";
+        s.warnings.push("Online cover lookup was turned off, so the scan stopped looking albums up.");
+        return false;
+      };
       const lookUp = async (a: ScanAlbum) => {
         a.status = "searching";
         a.error = undefined;
         try {
           const r = await this.finder.find(a, { signal });
+          if (signal.aborted) return;
           if ((a.status as ScanAlbumStatus) === "saved") return; // saved meanwhile
           a.candidates = r.candidates;
           a.status = r.candidates.length ? "found" : r.warnings.length ? "error" : "no-match";
           if (!r.candidates.length && r.warnings.length) a.error = r.warnings[0];
         } catch (err) {
           if (signal.aborted) return;
+          if ((a.status as ScanAlbumStatus) === "saved") return;
           a.status = "error";
           a.error = (err as Error).message;
         }
       };
-      for (const a of todo) {
-        if (signal.aborted) return;
-        if (a.status !== "waiting") continue; // saved meanwhile
-        await lookUp(a);
-        this.s.done++;
-      }
+      const lookUpAll = async (list: ScanAlbum[], status: ScanAlbumStatus) => {
+        for (const a of list) {
+          if (signal.aborted) return false;
+          if (a.status !== status) continue; // saved meanwhile
+          if (!stillOnline()) return false;
+          await lookUp(a);
+          s.done++;
+        }
+        return !signal.aborted;
+      };
+      if (!(await lookUpAll(todo, "waiting"))) return this.stopped(s, signal);
       // A service that was busy often answers a little later: try those once more.
       const retry = todo.filter((a) => a.status === "error");
-      if (retry.length && !signal.aborted) {
-        this.s.total += retry.length;
-        await new Promise((r) => setTimeout(r, this.retryDelay));
-        for (const a of retry) {
-          if (signal.aborted) return;
-          await lookUp(a);
-          this.s.done++;
+      if (retry.length) {
+        s.total += retry.length;
+        try {
+          await sleep(this.retryDelay, signal);
+        } catch {
+          return;
         }
+        if (!(await lookUpAll(retry, "error"))) return this.stopped(s, signal);
       }
       const failed = todo.filter((a) => a.status === "error");
       if (failed.length) {
-        this.s.warnings.push(`${failed.length === 1 ? "One album" : `${failed.length} albums`} couldn't be looked up because a service was busy. Use “Scan again” later, or “Choose…” to try one.`);
+        s.warnings.push(`${failed.length === 1 ? "One album" : `${failed.length} albums`} couldn't be looked up because a service was busy. Use “Scan again” later, or “Choose…” to try one.`);
       }
     }
-    this.s.state = "done";
-    this.s.finishedAt = Date.now();
+    s.state = "done";
+    s.finishedAt = Date.now();
   }
+
+  /** Ends a scan that stopped looking albums up (cancelled, or lookup turned off). */
+  private stopped(s: ScanState, signal: AbortSignal) {
+    if (signal.aborted) return;
+    s.state = "done";
+    s.finishedAt = Date.now();
+  }
+}
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) return reject(new Error("Cancelled."));
+    const onAbort = () => {
+      clearTimeout(t);
+      reject(new Error("Cancelled."));
+    };
+    const t = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function blank(online: boolean): ScanState {

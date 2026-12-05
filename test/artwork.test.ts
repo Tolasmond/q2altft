@@ -1,8 +1,9 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { readTrackInfo } from "../server/tags.ts";
+import { getEventListeners } from "node:events";
 import {
-  ArtworkFinder, checkCoverJpeg, cleanAlbum, isAllowedImageHost, matchConfidence, nameSimilarity,
+  ArtworkFinder, CONFIDENT, RateLimiter, checkCoverJpeg, cleanAlbum, isAllowedImageHost, matchConfidence, nameSimilarity,
 } from "../server/artwork.ts";
 import { chunked, fakeJpeg, flac, m4a, mp3, mp3v24, startFakeServices, type FakeServices } from "./fixtures.ts";
 
@@ -55,7 +56,72 @@ test("a cover frame cut off by the cap still counts as embedded art", async () =
   assert.equal(info.album, "Big");
 });
 
+// ID3 "unsynchronisation" puts a 0x00 after every 0xFF byte in the tag.
+const unsyncEncode = (b: Buffer) => {
+  const out: number[] = [];
+  for (const x of b) {
+    out.push(x);
+    if (x === 0xff) out.push(0);
+  }
+  return Buffer.from(out);
+};
+const ss = (n: number) => Buffer.from([(n >> 21) & 0x7f, (n >> 14) & 0x7f, (n >> 7) & 0x7f, n & 0x7f]);
+const be32 = (n: number) => {
+  const b = Buffer.alloc(4);
+  b.writeUInt32BE(n);
+  return b;
+};
+// Latin-1 text with 0xFF bytes ("ÿ"), which unsynchronisation changes.
+const latin1 = (s: string) => Buffer.concat([Buffer.from([0]), Buffer.from(s, "latin1")]);
+
+test("reads unsynchronised ID3v2.3 tags", async () => {
+  const frame = (id: string, data: Buffer) => Buffer.concat([Buffer.from(id), be32(data.length), Buffer.from([0, 0]), data]);
+  // v2.3 frame sizes count the bytes before unsynchronisation.
+  const frames = Buffer.concat([frame("TPE1", latin1("ÿÿÿÿ Band")), frame("TALB", latin1("ýÿ Album")), Buffer.alloc(20)]);
+  const body = unsyncEncode(frames);
+  const tag = Buffer.concat([Buffer.from("ID3"), Buffer.from([3, 0, 0x80]), ss(body.length), body, Buffer.alloc(100, 0xfb)]);
+  const info = await readTrackInfo(chunked(tag), "a.mp3");
+  assert.equal(info.artist, "ÿÿÿÿ Band");
+  assert.equal(info.album, "ýÿ Album");
+});
+
+test("reads ID3v2.4 frames that are unsynchronised or carry a data length", async () => {
+  const frame = (id: string, data: Buffer) => {
+    const stored = Buffer.concat([ss(data.length), unsyncEncode(data)]); // data length indicator + unsync
+    return Buffer.concat([Buffer.from(id), ss(stored.length), Buffer.from([0, 0x03]), stored]);
+  };
+  const body = Buffer.concat([frame("TPE1", latin1("ÿ Band")), frame("TALB", latin1("Album ÿ"))]);
+  const tag = Buffer.concat([Buffer.from("ID3"), Buffer.from([4, 0, 0]), ss(body.length), body, Buffer.alloc(100)]);
+  const info = await readTrackInfo(chunked(tag), "a.mp3");
+  assert.equal(info.artist, "ÿ Band");
+  assert.equal(info.album, "Album ÿ");
+});
+
+test("a FLAC comment block cut off by the cap means 'unknown', not 'no art'", async () => {
+  const big = flac({ album: "x".repeat(100_000), picture: fakeJpeg() });
+  assert.equal((await readTrackInfo(chunked(big), "a.flac", 20_000)).embeddedArt, null);
+});
+
 // ------------------------------------------------------------------ names
+
+test("names in other scripts are compared, not treated as empty", () => {
+  // Before, both names reduced to "" and any artist "contained" an empty one.
+  assert.ok(matchConfidence({ artist: "椎名林檎", album: "Bon Appetit" }, "Random Person", "Bon Appetit") < CONFIDENT);
+  assert.ok(matchConfidence({ artist: "Кино", album: "Группа крови" }, "Some Band", "Группа крови") < CONFIDENT);
+  assert.ok(matchConfidence({ artist: "椎名林檎", album: "三毒史" }, "椎名林檎", "三毒史") >= CONFIDENT);
+  assert.ok(matchConfidence({ artist: "Кино", album: "Группа крови" }, "Кино", "Группа крови") >= CONFIDENT);
+  assert.ok(nameSimilarity("東京事変", "東京事変") === 1);
+  assert.ok(nameSimilarity("東京事変", "椎名林檎") < 0.5);
+  // Full-width letters still match their normal forms.
+  assert.ok(nameSimilarity("ＡＴＬＵＳ", "Atlus") === 1);
+});
+
+test("waiting for the rate limiter doesn't leave listeners on the signal", async () => {
+  const limiter = new RateLimiter(5);
+  const ac = new AbortController();
+  for (let i = 0; i < 5; i++) await limiter.wait(ac.signal);
+  assert.equal(getEventListeners(ac.signal, "abort").length, 0);
+});
 
 test("cleanAlbum drops disc markers but keeps real titles", () => {
   assert.equal(cleanAlbum("Greatest Hits Vol. 1 [Disc 1]"), "Greatest Hits Vol. 1");

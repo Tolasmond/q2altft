@@ -1,7 +1,7 @@
 import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { Readable } from "node:stream";
+import { PassThrough, Readable } from "node:stream";
 import { Q2Device, DeviceError } from "../server/device.ts";
 import { startFakeDevice, type FakeDevice } from "./fake-device.ts";
 
@@ -17,6 +17,8 @@ beforeEach(() => {
   fs.rmSync(fake.dir, { recursive: true, force: true });
   fs.mkdirSync(fake.dir);
   fake.failUploadsAfter = null;
+  fake.onRequest = null;
+  fake.onUpload = null;
 });
 
 const up = (folder: string, name: string, content: string, opts = {}) =>
@@ -115,4 +117,40 @@ test("operations with an already-cancelled signal reject cleanly", async () => {
     device.rawUpload("/mnt/mmc/", "b.mp3", Readable.from([Buffer.from("x")]), 1, { signal: ac.signal }),
     (e: DeviceError) => e.code === "aborted",
   );
+});
+
+test("two uploads to the same name at once: one wins, the other is refused", async () => {
+  // Without a lock both would see the name as free, and the second would
+  // silently replace the first.
+  const results = await Promise.allSettled([
+    up("/mnt/mmc/A/", "song.mp3", "first"),
+    up("/mnt/mmc/A/", "SONG.mp3", "second"),
+  ]);
+  assert.deepEqual(results.map((r) => r.status).sort(), ["fulfilled", "rejected"]);
+  const lost = results.find((r) => r.status === "rejected") as PromiseRejectedResult;
+  assert.equal((lost.reason as DeviceError).code, "conflict");
+  assert.deepEqual(fake.names("A"), ["song.mp3"]);
+  assert.equal(fake.read("A/song.mp3")?.toString(), "first");
+});
+
+test("an overwrite cancelled before it reached the player keeps the original", async () => {
+  fake.write("A/keep.mp3", "original");
+  // Hold the write lock with a slow upload of another file.
+  const slow = new PassThrough();
+  const busy = device.uploadFile("/mnt/mmc/A/", "slow.mp3", slow, 10);
+  slow.write("12345");
+  await new Promise((r) => setTimeout(r, 50));
+  const ac = new AbortController();
+  const queued = up("/mnt/mmc/A/", "keep.mp3", "replacement", { overwrite: true, signal: ac.signal });
+  await new Promise((r) => setTimeout(r, 50)); // checked, now waiting for the lock
+  ac.abort();
+  await assert.rejects(queued, (e: DeviceError) => e.code === "aborted");
+  slow.end("67890");
+  await busy;
+  assert.equal(fake.read("A/keep.mp3")?.toString(), "original");
+});
+
+test("OPUS files are accepted, like the real player does", async () => {
+  await up("/mnt/mmc/A/", "track.opus", "opus");
+  assert.equal(fake.read("A/track.opus")?.toString(), "opus");
 });

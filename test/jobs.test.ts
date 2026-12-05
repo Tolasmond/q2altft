@@ -20,6 +20,8 @@ beforeEach(() => {
   fs.rmSync(fake.dir, { recursive: true, force: true });
   fs.mkdirSync(fake.dir);
   fake.failUploadsAfter = null;
+  fake.onRequest = null;
+  fake.onUpload = null;
   changes = [];
 });
 
@@ -128,4 +130,92 @@ test("cancelling rolls back", async () => {
   assert.equal(s.status, "cancelled");
   assert.deepEqual(fake.names(""), ["Album"]);
   assert.equal(fake.names("Album").length, 20);
+});
+
+const OLD = new Date("2001-01-01T00:00:00Z");
+const age = (rel: string) => fs.utimesSync(`${fake.dir}/${rel}`, OLD, OLD);
+
+test("a failed move only removes what it created", async () => {
+  fake.write("Album/01.flac", "a");
+  fake.write("Album/02.flac", "b");
+  fake.onUpload = (target) => {
+    if (!target.endsWith("/New/02.flac")) return;
+    // Something else puts a file into the new folder meanwhile, then the copy fails.
+    fake.write("New/theirs.mp3", "not ours");
+    return "fail";
+  };
+  const s = await finish(await jobs.startMove("/mnt/mmc/Album/", "/mnt/mmc/New", false));
+  assert.equal(s.status, "failed");
+  assert.deepEqual(fake.names("Album"), ["01.flac", "02.flac"]);
+  assert.deepEqual(fake.names("New"), ["theirs.mp3"], "our copy is gone, their file is not");
+});
+
+test("a source file changed during the copy (same size) keeps the original", async () => {
+  fake.write("Album/01.flac", "aaaa");
+  fake.write("Album/02.flac", "bbbb");
+  age("Album/01.flac");
+  age("Album/02.flac");
+  fake.onUpload = (target) => {
+    if (target.endsWith("/New/02.flac")) fake.write("Album/01.flac", "AAAA"); // already copied
+  };
+  const s = await finish(await jobs.startMove("/mnt/mmc/Album/", "/mnt/mmc/New", false));
+  assert.equal(s.status, "failed");
+  assert.match(s.error ?? "", /changed while it was being copied/);
+  assert.equal(fake.read("Album/01.flac")?.toString(), "AAAA", "the newer version wasn't deleted");
+});
+
+test("cancelling after the last file is copied still rolls back", async () => {
+  fake.write("Album/01.flac", "a");
+  fake.write("Album/02.flac", "b");
+  let job: JobState | null = null;
+  let copied = 0;
+  fake.onUpload = () => void copied++;
+  // The source is re-read once everything is copied: cancel right then.
+  fake.onRequest = (method, pathname, params) => {
+    if (copied === 2 && pathname === "/list" && params.get("path") === "/mnt/mmc/Album/" && job) jobs.cancel(job.id);
+  };
+  job = await jobs.startMove("/mnt/mmc/Album/", "/mnt/mmc/New", false);
+  const s = await finish(job);
+  assert.equal(s.status, "cancelled");
+  assert.deepEqual(fake.names(""), ["Album"]);
+  assert.deepEqual(fake.names("Album"), ["01.flac", "02.flac"]);
+});
+
+test("a cancelled letter-case rename says where the files are", async () => {
+  fake.write("queen/song.mp3", "s");
+  let job: JobState | null = null;
+  fake.onUpload = (target) => {
+    // Second stage: from the temporary name to the final one.
+    if (target.endsWith("/Song.mp3") && job) {
+      jobs.cancel(job.id);
+      return "fail";
+    }
+  };
+  job = await jobs.startMove("/mnt/mmc/queen/song.mp3", "/mnt/mmc/queen/Song.mp3", false);
+  const s = await finish(job);
+  assert.equal(s.status, "cancelled");
+  const [parked] = fake.names("queen");
+  assert.match(parked, /^Song\.q2altft-.+\.mp3$/);
+  assert.match(s.error ?? "", new RegExp(`temporary name "${parked.replace(/[.]/g, "\\.")}"`));
+});
+
+test("a second move into or out of a busy location is refused", async () => {
+  fake.write("A/01.flac", "a");
+  fake.write("B/01.flac", "b");
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  let uploading!: () => void;
+  const started = new Promise<void>((r) => (uploading = r));
+  fake.onUpload = () => {
+    uploading();
+    return held;
+  };
+  const first = await jobs.startMove("/mnt/mmc/A/", "/mnt/mmc/New", false);
+  await started;
+  await assert.rejects(jobs.startMove("/mnt/mmc/B/", "/mnt/mmc/A/B", false), /Another move/);
+  await assert.rejects(jobs.startMove("/mnt/mmc/A/01.flac", "/mnt/mmc/B/moved.flac", false), /Another move/);
+  assert.equal(jobs.isBusy("/mnt/mmc/New/01.flac"), true);
+  release();
+  assert.equal((await finish(first)).status, "done");
+  assert.equal(jobs.isBusy("/mnt/mmc/New/"), false);
 });

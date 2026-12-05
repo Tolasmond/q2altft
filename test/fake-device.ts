@@ -19,6 +19,10 @@ export interface FakeDevice {
   requests: string[];
   /** When set, uploads fail after this many body bytes by resetting the connection. */
   failUploadsAfter: number | null;
+  /** Test hook, awaited at the start of every request. */
+  onRequest: ((method: string, pathname: string, params: URLSearchParams) => void | Promise<void>) | null;
+  /** Test hook, awaited once an upload has arrived (with its device path), before it's written. "fail" hangs up instead. */
+  onUpload: ((target: string) => "fail" | void | Promise<"fail" | void>) | null;
   close(): Promise<void>;
   write(rel: string, content: string | Buffer): void;
   read(rel: string): Buffer | null;
@@ -78,6 +82,8 @@ export async function startFakeDevice(): Promise<FakeDevice> {
     dir,
     requests,
     failUploadsAfter: null,
+    onRequest: null,
+    onUpload: null,
     async close() {
       await new Promise<void>((r) => server.close(() => r()));
       server.closeAllConnections();
@@ -110,16 +116,18 @@ export async function startFakeDevice(): Promise<FakeDevice> {
     const url = new URL(req.url ?? "/", "http://x");
     requests.push(`${req.method} ${url.pathname}`);
     try {
+      await fake.onRequest?.(req.method ?? "", url.pathname, url.searchParams);
       if (req.method === "GET" && url.pathname === "/list") {
         const devPath = url.searchParams.get("path") ?? "";
         const p = resolve(devPath);
         if (!p || devPath === "/mnt/" || !fs.existsSync(p) || !fs.statSync(p).isDirectory()) return hangUp(res);
         const base = devPath.endsWith("/") ? devPath : devPath + "/";
+        // The real field is called ctime; use the modification time so tests can set it.
         const out = fs.readdirSync(p).map((name) => {
           const st = fs.statSync(path.join(p, name));
           return st.isDirectory()
-            ? { path: base + name + "/", name, ctime: String(Math.floor(st.ctimeMs / 1000)) }
-            : { path: base + name, name, ctime: String(Math.floor(st.ctimeMs / 1000)), size: String(st.size) };
+            ? { path: base + name + "/", name, ctime: String(Math.floor(st.mtimeMs / 1000)) }
+            : { path: base + name, name, ctime: String(Math.floor(st.mtimeMs / 1000)), size: String(st.size) };
         });
         return cgiReply(res, "application/json; charset=utf-8", JSON.stringify(out));
       }
@@ -154,10 +162,11 @@ export async function startFakeDevice(): Promise<FakeDevice> {
         const parts = splitMultipart(buf, boundary);
         const pathPart = parts.find((p) => p.name === "path");
         const filePart = parts.find((p) => p.name === "files[]"); // only the first file (quirk #3)
+        const folder = pathPart?.data.toString("utf8") ?? "";
+        const filename = filePart?.filename ? formDecode(filePart.filename) : ""; // quirk #8
+        if ((await fake.onUpload?.(folder + filename)) === "fail") return hangUp(res);
         cgiReply(res, "text/html", "");
         if (!pathPart || !filePart?.filename) return;
-        const folder = pathPart.data.toString("utf8");
-        const filename = formDecode(filePart.filename); // quirk #8
         const ext = filename.includes(".") ? filename.slice(filename.lastIndexOf(".") + 1).toUpperCase() : "";
         if (!DEVICE_TYPES.has(ext)) return; // quirk #6
         const target = resolve(folder + filename); // quirk #4: string concatenation

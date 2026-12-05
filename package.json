@@ -1,0 +1,29 @@
+{
+  "name": "q2altft",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A friendlier English file manager for the Shanling Q2's Wi-Fi file transfer service",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "start": "npm run build && node server/index.ts",
+    "build": "vite build",
+    "dev": "concurrently -k -n server,web -c blue,magenta \"node --watch-path=server server/index.ts --no-open --dev --port 8890\" \"vite\"",
+    "check": "tsc -p server/tsconfig.json && svelte-check --tsconfig ./tsconfig.json --workspace web",
+    "test": "node --test \"test/**/*.test.ts\"",
+    "demo": "npm run build && node test/demo.ts"
+  },
+  "devDependencies": {
+    "@lucide/svelte": "^1.88.0",
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "@types/node": "^26.6.11",
+    "concurrently": "^10.1.0",
+    "svelte": "^5.60.2",
+    "svelte-check": "^4.7.9",
+    "typescript": "^6.0.3",
+    "vite": "^8.4.1"
+  }
+}

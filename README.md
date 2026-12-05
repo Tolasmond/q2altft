@@ -51,7 +51,7 @@ sits between your browser and the player and handles all of that:
 |---|---|
 | No rename or move | Copies the item to the new name/place, checks every file arrived with the right size, then deletes the original. If anything fails or you cancel, the partial copy is removed and the original is untouched. |
 | Unsupported file types are silently discarded | Skips them before uploading and tells you which ones. Folders containing them can still be moved; those files stay behind, after you confirm. |
-| Uploads silently overwrite | Checks first and asks whether to replace or skip. |
+| Uploads silently overwrite | Checks first. Files already there with the same size are skipped, so re-dropping a folder after an interrupted upload sends only what's missing. If a file with the same name has a different size, it asks whether to replace or skip it. |
 | Uploads into missing folders are silently lost | Creates the folders first, so dropped folders keep their structure. |
 | Only the first file of a multi-file upload is kept | Sends one file per request, in a queue. |
 | Filenames with `+` or `%` get mangled | Encodes names so they arrive exactly as written. |

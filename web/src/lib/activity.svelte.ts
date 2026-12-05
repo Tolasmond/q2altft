@@ -69,20 +69,36 @@ class Activity {
     // Names already waiting in the queue count as taken, too.
     const queued = new Set(this.activeUploads.map((u) => (u.folder + u.name).toLowerCase()));
 
+    // Files already on the player with the same size were most likely uploaded
+    // before (an earlier, interrupted batch), so they're skipped without asking.
+    // Same name with a different size (a partial copy, or a different version)
+    // goes to the conflict prompt.
     const conflicts: { folder: string; name: string }[] = [];
+    const identical = new Set<string>();
     try {
       for (const [folder, items] of byFolder) {
-        const { conflicts: c } = await api.checkUpload(folder, items.map((p) => p.file.name));
-        for (const x of c) conflicts.push({ folder, name: x.name });
+        const { conflicts: c } = await api.checkUpload(folder, items.map((p) => ({ name: p.file.name, size: p.file.size })));
+        const found = new Map(c.map((x) => [x.name.toLowerCase(), x]));
         for (const p of items) {
-          if (queued.has((folder + p.file.name).toLowerCase()) && !c.some((x) => x.name === p.file.name)) {
-            conflicts.push({ folder, name: p.file.name });
-          }
+          const key = (folder + p.file.name).toLowerCase();
+          const x = found.get(p.file.name.toLowerCase());
+          if (queued.has(key)) conflicts.push({ folder, name: p.file.name });
+          else if (x?.same) identical.add(key);
+          else if (x) conflicts.push({ folder, name: p.file.name });
         }
       }
     } catch (err) {
       toasts.show("error", "Couldn't start the upload", (err as Error).message);
       return;
+    }
+    if (identical.size) {
+      const all = identical.size === wanted.length;
+      toasts.show("info",
+        all
+          ? identical.size === 1 ? "This file is already on the player" : `All ${identical.size} files are already on the player`
+          : `Skipped ${plural(identical.size, "file")} already on the player`,
+        "Same name and size. To send one again anyway, delete it on the player first.");
+      if (all) return;
     }
 
     let overwrite = false;
@@ -100,7 +116,8 @@ class Activity {
 
     for (const [folder, items] of byFolder) {
       for (const p of items) {
-        if (skip.has((folder + p.file.name).toLowerCase())) continue;
+        const key = (folder + p.file.name).toLowerCase();
+        if (skip.has(key) || identical.has(key)) continue;
         const id = this.nextId++;
         files.set(id, p.file);
         this.uploads.push({

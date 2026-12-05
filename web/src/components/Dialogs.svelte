@@ -169,12 +169,13 @@
   </Dialog>
 {:else if d?.kind === "conflict"}
   {@const c = d}
-  <Dialog title={c.names.length === 1 ? "This file is already on the player" : `${c.names.length} files are already on the player`} onclose={() => c.resolve("cancel")}>
+  <Dialog title={c.names.length === 1 ? "A different file with this name is on the player" : `${c.names.length} different files with these names are on the player`} onclose={() => c.resolve("cancel")}>
     <ul class="names">
       {#each c.names.slice(0, 8) as n (n)}<li>{n}</li>{/each}
       {#if c.names.length > 8}<li class="muted">and {c.names.length - 8} more</li>{/if}
     </ul>
-    <p>Replace {c.names.length === 1 ? "it" : "them"} with the new {c.names.length === 1 ? "file" : "files"}, or skip and upload only the rest?</p>
+    <p>{c.names.length === 1 ? "The copy there isn't" : "The copies there aren't"} the same size as yours: {c.names.length === 1 ? "it's" : "they're"} a different version, or left over from an upload that was cut off.
+      Replace {c.names.length === 1 ? "it" : "them"} with the new {c.names.length === 1 ? "file" : "files"}, or skip and upload only the rest?</p>
     {#snippet footer()}
       <button class="btn" onclick={() => c.resolve("cancel")}>Cancel upload</button>
       <button class="btn" onclick={() => c.resolve("skip")}>Skip</button>

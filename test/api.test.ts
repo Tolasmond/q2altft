@@ -86,6 +86,23 @@ test("upload, conflict check, and overwrite", async () => {
   });
   assert.deepEqual((await json(r)).conflicts.map((c: { name: string }) => c.name), ["01 a+b.FLAC"]);
 
+  // With sizes: a same-size file is "same" (skippable), a different size is not.
+  r = await fetch(`${base}/api/upload/check`, {
+    method: "POST", headers: H, body: JSON.stringify({
+      folder: "/mnt/mmc/New/Album/",
+      files: [{ name: "01 a+b.FLAC", size: 5 }, { name: "other.mp3", size: 5 }],
+    }),
+  });
+  assert.deepEqual((await json(r)).conflicts, [{ name: "01 a+b.FLAC", type: "file", size: 5, same: true }]);
+  r = await fetch(`${base}/api/upload/check`, {
+    method: "POST", headers: H, body: JSON.stringify({ folder: "/mnt/mmc/New/Album/", files: [{ name: "01 A+B.flac", size: 3 }] }),
+  });
+  assert.deepEqual((await json(r)).conflicts, [{ name: "01 A+B.flac", type: "file", size: 5, same: false }]);
+  r = await fetch(`${base}/api/upload/check`, {
+    method: "POST", headers: H, body: JSON.stringify({ folder: "/mnt/mmc/New/", files: [{ name: "Album", size: 0 }] }),
+  });
+  assert.equal((await json(r)).conflicts[0].same, false, "a folder never counts as the same file");
+
   r = await put();
   assert.equal(r.status, 409);
   r = await put(true);

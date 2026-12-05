@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type http from "node:http";
 import { pipeline } from "node:stream/promises";
-import { DeviceError, type Q2Device } from "./device.ts";
+import { DeviceError, type Entry, type Q2Device } from "./device.ts";
 import { JobManager, UnsupportedFilesError, messageOf } from "./jobs.ts";
 import { CoverCache, SearchIndex } from "./library.ts";
 import {
@@ -191,22 +191,36 @@ export function createApp(device: Q2Device, opts: Options) {
       res.end(cover.data);
     },
 
-    /** Which of these names already exist in a folder (case-insensitive)? */
+    /**
+     * Which of these files already exist in a folder (case-insensitive)? Send
+     * `files: [{name, size}]` (or just `names`). `same` is true when the existing
+     * entry is a file of the same size, so a re-upload can skip it.
+     */
     "POST /api/upload/check": async (req, res) => {
       requireDevice();
       const body = await readJson(req);
       const folder = asFolder(str(body.folder, "folder"));
-      const names = Array.isArray(body.names) ? body.names.filter((n): n is string => typeof n === "string") : [];
-      let entries: { name: string; type: string }[] = [];
+      const wanted: { name: string; size?: number }[] = [];
+      if (Array.isArray(body.files)) {
+        for (const f of body.files) {
+          if (f && typeof f.name === "string") wanted.push({ name: f.name, size: Number.isFinite(f.size) ? f.size : undefined });
+        }
+      } else if (Array.isArray(body.names)) {
+        for (const n of body.names) if (typeof n === "string") wanted.push({ name: n });
+      }
+      let entries: Entry[] = [];
       try {
         entries = await device.list(folder);
       } catch (err) {
         if (!(err instanceof DeviceError && err.code === "not-found")) throw err;
       }
       const existing = new Map(entries.map((e) => [e.name.toLowerCase(), e]));
-      const conflicts = names
-        .filter((n) => existing.has(n.toLowerCase()))
-        .map((n) => ({ name: n, type: existing.get(n.toLowerCase())!.type }));
+      const conflicts = wanted.flatMap((w) => {
+        const e = existing.get(w.name.toLowerCase());
+        if (!e) return [];
+        const same = e.type === "file" && w.size !== undefined && e.size === w.size;
+        return [{ name: w.name, type: e.type, size: e.size, same }];
+      });
       sendJson(res, 200, { conflicts });
     },
 

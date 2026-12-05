@@ -99,8 +99,9 @@ export const api = {
     call<{ job: JobState }>("POST", "/api/move", { from, toFolder, force }),
   job: (id: string) => call<{ job: JobState }>("GET", `/api/jobs/${enc(id)}`),
   cancelJob: (id: string) => call<{ cancelled: boolean }>("POST", `/api/jobs/${enc(id)}/cancel`),
-  checkUpload: (folder: string, names: string[]) =>
-    call<{ conflicts: { name: string; type: "file" | "folder" }[] }>("POST", "/api/upload/check", { folder, names }),
+  checkUpload: (folder: string, files: { name: string; size: number }[]) =>
+    call<{ conflicts: { name: string; type: "file" | "folder"; size: number | null; same: boolean }[] }>(
+      "POST", "/api/upload/check", { folder, files }),
   search: (q: string, hidden: boolean) =>
     call<{ status: SearchStatus; results: SearchResult[]; total: number }>(
       "GET", `/api/search?q=${enc(q)}${hidden ? "&hidden=1" : ""}`),

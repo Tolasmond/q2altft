@@ -19,7 +19,10 @@ gives you a modern file manager in your browser:
 - Preview tracks in the browser (MP3, FLAC, WAV, OGG, OPUS, M4A, AAC, AIFF)
 - Light and dark mode, keyboard shortcuts
 
-![Album art grid](docs/screenshot-grid.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-grid-dark.png">
+  <img alt="Album art grid" src="docs/screenshot-grid.png">
+</picture>
 
 ## Running it
 
@@ -77,7 +80,10 @@ looks each album up:
 2. the [iTunes Search API](https://performance-partners.apple.com/search-api),
    when MusicBrainz has no confident match.
 
-![Missing covers](docs/screenshot-covers.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-covers-dark.png">
+  <img alt="Missing covers" src="docs/screenshot-covers.png">
+</picture>
 
 Matches that look certain are ticked for you. Check the rest, then save them
 together. Covers are saved as 500 × 500 baseline JPEGs under 100 KB, the kind

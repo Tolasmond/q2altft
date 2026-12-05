@@ -11,8 +11,9 @@
   import PlayerBar from "./components/PlayerBar.svelte";
   import Toasts from "./components/Toasts.svelte";
   import Dialogs from "./components/Dialogs.svelte";
+  import CoversScreen from "./components/CoversScreen.svelte";
   import { api, displayPath, parentOf, ROOT, type Entry } from "./lib/api";
-  import { app, navigate, pathFromHash, toasts, ui } from "./lib/state.svelte";
+  import { app, navigate, pathFromHash, screenFromHash, toasts, ui } from "./lib/state.svelte";
   import { activity, filesFromDrop, filesFromInput } from "./lib/activity.svelte";
   import { player } from "./lib/player.svelte";
   import { canPlay, formatSize, kindOf, plural } from "./lib/format";
@@ -54,12 +55,18 @@
     }
   }
 
+  /** Shows the screen the address asks for: a folder, or the missing covers screen. */
+  function route() {
+    app.screen = screenFromHash();
+    if (app.screen === "files" && app.status?.configured) void app.load(pathFromHash());
+  }
+
   onMount(() => {
-    const onHash = () => app.status?.configured && void app.load(pathFromHash());
-    window.addEventListener("hashchange", onHash);
+    window.addEventListener("hashchange", route);
+    api.info().then((i) => (app.onlineArtwork = i.onlineArtwork), () => {});
     void refreshStatus().then(() => {
       booted = true;
-      if (app.status?.configured) void app.load(pathFromHash());
+      route();
     });
     const timer = setInterval(refreshStatus, 15_000);
     const beforeUnload = (e: BeforeUnloadEvent) => {
@@ -67,7 +74,7 @@
     };
     window.addEventListener("beforeunload", beforeUnload);
     return () => {
-      window.removeEventListener("hashchange", onHash);
+      window.removeEventListener("hashchange", route);
       window.removeEventListener("beforeunload", beforeUnload);
       clearInterval(timer);
     };
@@ -105,16 +112,28 @@
 
   const hasFiles = (e: DragEvent) => !!e.dataTransfer?.types.includes("Files");
 
+  // Uploads by drag and drop only on the files screen. The cover dialog
+  // handles its own drops (an image to use as the cover).
+  const dropsHere = () => ready && app.screen === "files" && !app.query.trim();
+
   function onDragEnter(e: DragEvent) {
-    if (!hasFiles(e) || !ready || ui.dialog) return;
+    if (!hasFiles(e) || !dropsHere() || ui.dialog) return;
     e.preventDefault();
     dragDepth++;
   }
 
   function onDragOver(e: DragEvent) {
     if (!hasFiles(e) || !ready) return;
+    if (ui.dialog?.kind === "cover") {
+      // Inside the dialog it has already accepted the drag; elsewhere, refuse it.
+      if (!e.defaultPrevented) {
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "none";
+      }
+      return;
+    }
     e.preventDefault();
-    if (e.dataTransfer) e.dataTransfer.dropEffect = ui.dialog ? "none" : "copy";
+    if (e.dataTransfer) e.dataTransfer.dropEffect = ui.dialog || !dropsHere() ? "none" : "copy";
   }
 
   function onDragLeave(e: DragEvent) {
@@ -124,9 +143,10 @@
 
   function onDrop(e: DragEvent) {
     if (!hasFiles(e)) return;
-    e.preventDefault();
+    e.preventDefault(); // never let the browser open a dropped file
     dragDepth = 0;
-    if (!ready || ui.dialog || !e.dataTransfer) return;
+    if (ui.dialog?.kind === "cover") return;
+    if (!dropsHere() || ui.dialog || !e.dataTransfer) return;
     if (!app.status?.connected) return toasts.show("error", "The Q2 isn't connected", "Check that Wi-Fi transfer is on.");
     const dest = app.path;
     filesFromDrop(e.dataTransfer).then(
@@ -139,6 +159,7 @@
 
   function onKey(e: KeyboardEvent) {
     if (ui.dialog || !ready) return;
+    if (app.screen === "covers" && e.key !== "/") return;
     const t = e.target as HTMLElement;
     const typing = t.closest("input, textarea, select, [contenteditable]") && !(t as HTMLInputElement).type?.match(/checkbox|range/);
     if (typing) return;
@@ -181,9 +202,11 @@
   {#if !booted}
     <div class="center muted"></div>
   {:else if !ready}
-    <SetupScreen onconnected={() => app.load(pathFromHash())} />
+    <SetupScreen onconnected={route} />
   {:else if searching}
     <SearchResults />
+  {:else if app.screen === "covers"}
+    <CoversScreen />
   {:else}
     <Toolbar onUploadFiles={pickFiles} onUploadFolder={pickFolder} />
 

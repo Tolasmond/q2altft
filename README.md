@@ -13,6 +13,9 @@ gives you a modern file manager in your browser:
 - Rename and move files and folders (the player can't do this itself, see below)
 - Create folders, and delete with confirmation
 - Search the whole card
+- Add missing album covers: find every album without one, look covers up on
+  MusicBrainz and iTunes, review them and save them in one go, or use your
+  own image
 - Preview tracks in the browser (MP3, FLAC, WAV, OGG, M4A, AAC, AIFF)
 - Light and dark mode, keyboard shortcuts
 
@@ -61,9 +64,36 @@ sits between your browser and the player and handles all of that:
 Renames and moves run at about 2 MB/s, because every file goes to your
 computer and back. A typical album takes a minute or two.
 
+### Album covers
+
+The Q2 shows a `Folder.jpg` in an album's folder as its cover. **Missing
+covers** checks every album on the card, reads the first track's tags
+(artist, album, and MusicBrainz IDs if the files were tagged with Picard), and
+looks each album up:
+
+1. [MusicBrainz](https://musicbrainz.org) and its
+   [Cover Art Archive](https://coverartarchive.org), an open, community-run
+   music database;
+2. the [iTunes Search API](https://performance-partners.apple.com/search-api),
+   when MusicBrainz has no confident match.
+
+![Missing covers](docs/screenshot-covers.png)
+
+Matches that look certain are ticked for you. Check the rest, then save them
+together. Covers are saved as 500 × 500 baseline JPEGs under 100 KB, the kind
+of image small players display reliably. Albums whose music files already have
+a cover inside them are listed separately. **Add cover** / **Change cover** in
+an album folder does the same for one album, and also accepts an image from
+your computer (dropped or picked; non-square images are cropped to the centre).
+
 The server only listens on `localhost`, and rejects requests from other
 websites. Note that the player's own transfer service has no password, so
 anyone on your Wi-Fi can reach it while transfer mode is on.
+
+Cover lookup is the only thing that goes online. It sends just the artist and
+album names (or MusicBrainz IDs) to MusicBrainz and iTunes, and downloads
+images only from the Cover Art Archive and Apple. You can turn it off in
+Settings; adding your own images still works.
 
 ## Development
 
@@ -72,11 +102,12 @@ npm install
 npm run dev     # server with auto-restart + Vite dev server at http://localhost:5173
 npm test        # tests run against a fake Q2 that reproduces the real one's quirks
 npm run check   # type-check server and UI
-npm run demo    # try the UI with a fake player and a sample library
+npm run demo    # try the UI with a fake player, a sample library and fake cover services
 ```
 
 - `server/`: the local server. `device.ts` is the only code that talks to the
-  player; `jobs.ts` does rename/move; `library.ts` does search and covers.
+  player; `jobs.ts` does rename/move; `library.ts` does search and shows
+  covers; `covers.ts`, `artwork.ts` and `tags.ts` find and add missing ones.
 - `web/`: the Svelte 5 UI, built with Vite into `web/dist`.
 - `test/`: Node test-runner suites, the fake device (`fake-device.ts`) and
   the demo.
@@ -89,6 +120,11 @@ Q2 Transfer is built with these open-source projects:
 - [Vite](https://vite.dev) for building it
 - [Lucide](https://lucide.dev) for the icons
 - [Node.js](https://nodejs.org) for the local server
+
+Album covers come from [MusicBrainz](https://musicbrainz.org) and the
+[Cover Art Archive](https://coverartarchive.org), run by the MetaBrainz
+Foundation and its community, and from Apple's iTunes Search API. The covers
+themselves belong to their respective rights holders.
 
 Working out the player's API was made easier by the fact that its built-in
 page is based on Pierre-Olivier Latour's

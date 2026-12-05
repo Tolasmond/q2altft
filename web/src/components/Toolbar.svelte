@@ -1,17 +1,20 @@
 <script lang="ts">
   import {
     ChevronRight, House, Upload, FolderUp, FolderPlus, LayoutGrid, List, Eye, EyeOff, RefreshCw, Trash, Pencil,
-    FolderInput, Download, X,
+    FolderInput, Download, X, ImagePlus, ImageUp,
   } from "@lucide/svelte";
   import { api, crumbs } from "../lib/api";
-  import { app, navigate, ui } from "../lib/state.svelte";
-  import { plural } from "../lib/format";
+  import { app, navigate, ui, COVERS_HASH } from "../lib/state.svelte";
+  import { kindOf, plural } from "../lib/format";
 
   let { onUploadFiles, onUploadFolder }: { onUploadFiles: () => void; onUploadFolder: () => void } = $props();
 
   const trail = $derived(crumbs(app.path));
   const sel = $derived(app.selected);
   const selFiles = $derived(sel.filter((e) => e.type === "file"));
+  // An album folder: music directly inside it.
+  const isAlbum = $derived(app.loadedPath === app.path && app.entries.some((e) => e.type === "file" && kindOf(e.name) === "audio"));
+  const hasCover = $derived(app.entries.some((e) => e.type === "file" && kindOf(e.name) === "image" && !e.name.startsWith(".")));
 
   function downloadSelected() {
     // Browsers allow several downloads from one click if they're spaced out a little.
@@ -59,6 +62,11 @@
           <Pencil size={15} /> Rename
         </button>
       {/if}
+      {#if sel.length === 1 && sel[0].type === "folder"}
+        <button class="btn sm" onclick={() => ui.open({ kind: "cover", folder: sel[0].path })} title="Find or change this album's cover">
+          <ImageUp size={15} /> Cover…
+        </button>
+      {/if}
       <button class="btn sm" onclick={() => ui.open({ kind: "move", entries: sel })}><FolderInput size={15} /> Move to…</button>
       {#if selFiles.length}
         <button class="btn sm" onclick={downloadSelected} title={selFiles.length < sel.length ? "Folders can't be downloaded" : ""}>
@@ -74,6 +82,14 @@
       <button class="btn primary" onclick={onUploadFiles}><Upload size={16} /> Upload files</button>
       <button class="btn" onclick={onUploadFolder}><FolderUp size={16} /> Upload folder</button>
       <button class="btn" onclick={() => ui.open({ kind: "newFolder" })}><FolderPlus size={16} /> New folder</button>
+      {#if isAlbum}
+        <button class="btn" onclick={() => ui.open({ kind: "cover", folder: app.path })}>
+          <ImageUp size={16} /> {hasCover ? "Change cover" : "Add cover"}
+        </button>
+      {/if}
+      <button class="btn" onclick={() => (location.hash = COVERS_HASH)} title="Find albums on the card that have no cover">
+        <ImagePlus size={16} /> Missing covers
+      </button>
     </div>
   {/if}
 

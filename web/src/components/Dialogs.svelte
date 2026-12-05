@@ -3,6 +3,7 @@
   import Dialog from "./Dialog.svelte";
   import MoveDialog from "./MoveDialog.svelte";
   import SettingsDialog from "./SettingsDialog.svelte";
+  import CoverDialog from "./CoverDialog.svelte";
   import EntryIcon from "./EntryIcon.svelte";
   import { api, displayPath, type Entry } from "../lib/api";
   import { app, toasts, ui } from "../lib/state.svelte";
@@ -202,6 +203,8 @@
   <MoveDialog entries={d.entries} />
 {:else if d?.kind === "settings"}
   <SettingsDialog />
+{:else if d?.kind === "cover"}
+  {#key d}<CoverDialog folder={d.folder} initial={d.initial} onsaved={d.onsaved} />{/key}
 {:else if d?.kind === "shortcuts"}
   <Dialog title="Keyboard shortcuts" onclose={() => ui.close()}>
     <dl class="keys">

@@ -3,7 +3,7 @@
   import { api, displayPath, parentOf } from "../lib/api";
   import { formatDuration } from "../lib/format";
   import { player } from "../lib/player.svelte";
-  import { navigate, toasts } from "../lib/state.svelte";
+  import { app, navigate, toasts } from "../lib/state.svelte";
 
   let audio = $state<HTMLAudioElement>();
   let currentTime = $state(0);
@@ -17,6 +17,12 @@
   $effect(() => {
     player.el = audio ?? null;
     return () => (player.el = null);
+  });
+
+  // Try the cover again when one is added.
+  $effect(() => {
+    void app.coverVersion;
+    artFailed = false;
   });
 
   $effect(() => {
@@ -45,7 +51,7 @@
       <button class="track" onclick={() => navigate(parentOf(track.path))} title="Show in folder">
         <span class="art">
           {#if !artFailed}
-            <img src={api.coverUrl(parentOf(track.path))} alt="" onerror={() => (artFailed = true)} />
+            <img src={api.coverUrl(parentOf(track.path), app.coverVersion)} alt="" onerror={() => (artFailed = true)} />
           {:else}
             <FileMusic size={20} />
           {/if}

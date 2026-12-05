@@ -11,7 +11,7 @@
   let failed = $state<Record<string, boolean>>({});
 
   function art(entry: Entry): string | null {
-    if (entry.type === "folder") return api.coverUrl(entry.path);
+    if (entry.type === "folder") return api.coverUrl(entry.path, app.coverVersion);
     if (kindOf(entry.name) === "image") return api.fileUrl(entry.path);
     return null;
   }
@@ -35,8 +35,8 @@
         ondblclick={() => entry.type === "file" && onopen(entry)}
         aria-label={entry.type === "folder" ? `Open ${entry.name}` : entry.name}
       >
-        {#if src && !failed[entry.path]}
-          <img {src} alt="" loading="lazy" decoding="async" onerror={() => (failed[entry.path] = true)} />
+        {#if src && !failed[src]}
+          <img {src} alt="" loading="lazy" decoding="async" onerror={() => (failed[src] = true)} />
         {:else}
           <span class="placeholder"><EntryIcon {entry} size={34} /></span>
         {/if}

@@ -9,6 +9,19 @@
   let busy = $state(false);
   let error = $state<string | null>(null);
   let theme = $state<"system" | "light" | "dark">(currentTheme());
+  let onlineBusy = $state(false);
+
+  async function setOnline(on: boolean) {
+    onlineBusy = true;
+    try {
+      const r = await api.setOnlineArtwork(on);
+      app.onlineArtwork = r.onlineArtwork;
+    } catch (err) {
+      toasts.show("error", "Couldn't save the setting", (err as Error).message);
+    } finally {
+      onlineBusy = false;
+    }
+  }
 
   function currentTheme(): "system" | "light" | "dark" {
     const t = document.documentElement.dataset.theme;
@@ -90,6 +103,18 @@
   </div>
 
   <div class="section">
+    <div class="label">Album covers</div>
+    <label class="check">
+      <input type="checkbox" checked={app.onlineArtwork} disabled={onlineBusy} onchange={(e) => setOnline(e.currentTarget.checked)} />
+      Look up missing covers online
+    </label>
+    <p class="help muted">
+      Searches <a href="https://musicbrainz.org" target="_blank" rel="noreferrer">MusicBrainz</a> and its Cover Art Archive,
+      then iTunes, using only the artist and album names. With this off, you can still use images from your computer.
+    </p>
+  </div>
+
+  <div class="section">
     <div class="label">File types the Q2 accepts</div>
     <dl>
       <dt>Audio</dt><dd>{SUPPORTED.audio.join(", ")}</dd>
@@ -119,6 +144,21 @@
   .row {
     display: flex;
     gap: 8px;
+  }
+
+  label.check {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  label.check input {
+    width: 16px;
+    height: 16px;
+    margin: 0;
+    accent-color: var(--accent);
   }
 
   .ok {

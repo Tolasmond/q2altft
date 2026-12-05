@@ -47,6 +47,50 @@ export interface JobState {
   finishedAt: number | null;
 }
 
+export interface AlbumInfo {
+  folder: string;
+  name: string;
+  artist: string;
+  album: string;
+  mbReleaseGroupId?: string;
+  mbReleaseId?: string;
+  embeddedArt: boolean | null;
+  cover: string | null;
+}
+
+export interface CoverCandidate {
+  id: string;
+  source: "musicbrainz" | "itunes";
+  artist: string;
+  album: string;
+  detail: string;
+  thumbUrl: string;
+  imageUrl: string;
+  confidence: number;
+}
+
+/** Matches at or above this are ticked for saving without a second look. */
+export const CONFIDENT = 0.85;
+
+export interface ScanAlbum extends AlbumInfo {
+  status: "waiting" | "searching" | "found" | "no-match" | "error" | "saved" | "skipped";
+  candidates: CoverCandidate[];
+  error?: string;
+}
+
+export interface ScanState {
+  state: "idle" | "indexing" | "reading" | "searching" | "done" | "failed" | "cancelled";
+  online: boolean;
+  albums: ScanAlbum[];
+  albumCount: number;
+  done: number;
+  total: number;
+  error: string | null;
+  warnings: string[];
+  startedAt: number | null;
+  finishedAt: number | null;
+}
+
 export class ApiError extends Error {
   status: number;
   code: string;
@@ -106,8 +150,34 @@ export const api = {
     call<{ status: SearchStatus; results: SearchResult[]; total: number }>(
       "GET", `/api/search?q=${enc(q)}${hidden ? "&hidden=1" : ""}`),
   rescan: () => call<{ status: SearchStatus }>("POST", "/api/search/rescan"),
+  info: () => call<{ root: string; deviceUrl: string; onlineArtwork: boolean }>("GET", "/api/info"),
+  setOnlineArtwork: (onlineArtwork: boolean) =>
+    call<{ deviceUrl: string; onlineArtwork: boolean }>("PUT", "/api/config", { onlineArtwork }),
+  album: (path: string) => call<{ album: AlbumInfo; online: boolean }>("GET", `/api/artwork/album?path=${enc(path)}`),
+  findCovers: (q: { artist: string; album: string; mbReleaseGroupId?: string; mbReleaseId?: string }) =>
+    call<{ candidates: CoverCandidate[]; warnings: string[] }>("POST", "/api/artwork/search", q),
+  scan: () => call<{ scan: ScanState }>("GET", "/api/artwork/scan"),
+  startScan: (rescanCard = false) => call<{ scan: ScanState }>("POST", "/api/artwork/scan", { rescanCard }),
+  cancelScan: () => call<{ scan: ScanState }>("POST", "/api/artwork/scan/cancel"),
+  /** Saves a finished JPEG as the folder's Folder.jpg. */
+  saveCover: async (folder: string, jpeg: Blob, replace: boolean) => {
+    let res: Response;
+    try {
+      res = await fetch(`/api/artwork?folder=${enc(folder)}${replace ? "&replace=1" : ""}`, {
+        method: "PUT", headers: { "X-Q2altft": "1", "Content-Type": "image/jpeg" }, body: jpeg,
+      });
+    } catch {
+      throw new ApiError(0, "app-offline", "Lost contact with Q2 Transfer. Is it still running?");
+    }
+    if (!res.ok) {
+      const err = (await res.json().catch(() => ({}))).error ?? {};
+      throw new ApiError(res.status, err.code ?? "error", err.message ?? `Saving failed (${res.status}).`, err);
+    }
+  },
+  /** A remote cover image, fetched through the local server. */
+  coverImageUrl: (src: string) => `/api/artwork/image?src=${enc(src)}`,
   fileUrl: (path: string, download = false) => `/api/file?path=${enc(path)}${download ? "&download=1" : ""}`,
-  coverUrl: (folder: string) => `/api/cover?path=${enc(folder)}`,
+  coverUrl: (folder: string, version = 0) => `/api/cover?path=${enc(folder)}${version ? `&v=${version}` : ""}`,
 };
 
 /** Uploads one file with progress. Uses XHR because fetch can't report upload progress. */

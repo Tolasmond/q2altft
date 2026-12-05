@@ -8,9 +8,24 @@ import { fileURLToPath } from "node:url";
 export const APP_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CONFIG_FILE = path.join(APP_DIR, "config.json");
 
+function readVersion(): string {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(APP_DIR, "package.json"), "utf8")).version ?? "0.0.0";
+  } catch {
+    return "0.0.0";
+  }
+}
+
+export const APP_VERSION = readVersion();
+
+/** MusicBrainz asks every app to name itself and give a way to reach its maintainers. */
+export const USER_AGENT = `Q2Transfer/${APP_VERSION} ( https://github.com/Tolasmond/q2altft )`;
+
 export interface Config {
   deviceUrl: string; // "" means not set: the browser asks for one
   port: number;
+  /** Look up missing album covers online (MusicBrainz, iTunes). Defaults to on. */
+  onlineArtwork?: boolean;
 }
 
 export interface Options extends Config {
@@ -55,6 +70,7 @@ export function loadOptions(argv: string[]): Options {
   const opts: Options = {
     deviceUrl: typeof file.deviceUrl === "string" ? file.deviceUrl : DEFAULTS.deviceUrl,
     port: Number.isInteger(file.port) ? (file.port as number) : DEFAULTS.port,
+    onlineArtwork: file.onlineArtwork !== false,
     open: true,
     dev: false,
   };

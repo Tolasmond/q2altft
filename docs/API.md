@@ -74,6 +74,13 @@ Folders are deleted **recursively**.
 
 Concurrent read requests (several `list` calls at once) are handled fine.
 
+## Album art
+
+Checked on a real Q2 (December 2026): a `Folder.jpg` in an album's folder is
+shown as that album's cover. The test image was a 500 × 500 baseline JPEG of
+61 KB, in an album whose tracks have no embedded art. The player keeps its own
+artwork cache in the hidden `/mnt/mmc/.sldp/` folder.
+
 ## Supported file types (from the stock UI)
 
 Audio: ISO, DFF, DSF, APE, FLAC, AIF, AIFF, WAV, M4A, AAC, MP2, AC3, DTS, MP3, OGG, WMA,

@@ -1,5 +1,5 @@
 import { SvelteSet } from "svelte/reactivity";
-import { api, ApiError, ROOT, displayPath, type Entry, type Status } from "./api";
+import { api, ApiError, ROOT, displayPath, type AlbumInfo, type CoverCandidate, type Entry, type Status } from "./api";
 import { canPlay, collator } from "./format";
 
 // ------------------------------------------------------------- preferences
@@ -34,6 +34,10 @@ export function pathFromHash(): string {
   }
 }
 
+/** The "Missing covers" screen lives at #covers; everything else is a folder. */
+export const COVERS_HASH = "#covers";
+export const screenFromHash = (): "files" | "covers" => (location.hash === COVERS_HASH ? "covers" : "files");
+
 export function hashFor(path: string): string {
   const rel = displayPath(path);
   return "#/" + rel.split("/").filter(Boolean).map(encodeURIComponent).join("/");
@@ -64,6 +68,11 @@ class AppState {
   showHidden = $state<boolean>(pref("hidden", false));
   highlight = $state<string | null>(null);
   query = $state("");
+  screen = $state<"files" | "covers">("files");
+  /** Whether covers may be looked up online (Settings). */
+  onlineArtwork = $state(true);
+  /** Bumped when a cover changes, so cover images reload. */
+  coverVersion = $state(0);
 
   visible = $derived.by(() => {
     const list = this.showHidden ? this.entries : this.entries.filter((e) => !e.name.startsWith("."));
@@ -212,6 +221,13 @@ export type Dialog =
   | { kind: "delete"; entries: Entry[] }
   | { kind: "settings" }
   | { kind: "shortcuts" }
+  | {
+      kind: "cover";
+      folder: string;
+      /** Already known from a scan, to avoid looking it up again. */
+      initial?: { album: AlbumInfo; candidates: CoverCandidate[] };
+      onsaved?: () => void;
+    }
   | { kind: "conflict"; folder: string; names: string[]; resolve: (c: ConflictChoice) => void }
   | { kind: "unsupported"; entry: Entry; files: string[]; resolve: (ok: boolean) => void };
 

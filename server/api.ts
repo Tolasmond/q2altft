@@ -3,14 +3,17 @@
 import fs from "node:fs";
 import path from "node:path";
 import type http from "node:http";
+import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { DeviceError, type Entry, type Q2Device } from "./device.ts";
 import { JobManager, UnsupportedFilesError, messageOf } from "./jobs.ts";
 import { CoverCache, SearchIndex } from "./library.ts";
+import { ArtworkError, ArtworkFinder, checkCoverJpeg, isUnknown, type AlbumQuery } from "./artwork.ts";
+import { CoverScanner, describeAlbum } from "./covers.ts";
 import {
   ROOT, PathError, SUPPORTED_TYPES, asFile, asFolder, baseName, join, mimeOf, normalize, parentOf, validateName,
 } from "./paths.ts";
-import { APP_DIR, normalizeDeviceUrl, saveConfig, type Options } from "./config.ts";
+import { APP_DIR, USER_AGENT, normalizeDeviceUrl, saveConfig, type Options } from "./config.ts";
 
 type Req = http.IncomingMessage;
 type Res = http.ServerResponse;
@@ -59,6 +62,10 @@ function sendError(res: Res, err: unknown) {
   if (err instanceof PathError) {
     return sendJson(res, 400, { error: { code: "bad-path", message: err.message } });
   }
+  if (err instanceof ArtworkError) {
+    const status = { disabled: 403, unavailable: 502, "bad-image": 422, forbidden: 403 }[err.code];
+    return sendJson(res, status, { error: { code: `artwork-${err.code}`, message: err.message } });
+  }
   console.error(err);
   sendJson(res, 500, { error: { code: "internal", message: messageOf(err) } });
 }
@@ -80,6 +87,17 @@ async function readJson(req: Req): Promise<Record<string, unknown>> {
   throw new HttpError(400, "bad-json", "Expected a JSON object.");
 }
 
+async function readBody(req: Req, max: number): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const c of req) {
+    size += (c as Buffer).length;
+    if (size > max) throw new HttpError(413, "too-large", "That file is too large.");
+    chunks.push(c as Buffer);
+  }
+  return Buffer.concat(chunks);
+}
+
 function str(v: unknown, field: string): string {
   if (typeof v !== "string" || !v) throw new HttpError(400, "bad-request", `Missing "${field}".`);
   return v;
@@ -91,9 +109,18 @@ function disposition(kind: "inline" | "attachment", name: string): string {
   return `${kind}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`;
 }
 
-export function createApp(device: Q2Device, opts: Options) {
+const COVER_NAME = "Folder.jpg";
+const MAX_COVER_BYTES = 1024 * 1024;
+
+export function createApp(device: Q2Device, opts: Options, deps: { finder?: ArtworkFinder } = {}) {
   const search = new SearchIndex(device);
   const covers = new CoverCache(device);
+  const finder = deps.finder ?? new ArtworkFinder({ userAgent: USER_AGENT });
+  const online = () => opts.onlineArtwork !== false;
+  const scanner = new CoverScanner(device, search, finder, online);
+  const requireOnline = () => {
+    if (!online()) throw new ArtworkError("disabled", "Online cover lookup is turned off in Settings.");
+  };
   const changed = (folders: string[], deep: string[] = []) => {
     covers.invalidate([...folders, ...deep]);
     void search.refresh(folders, deep);
@@ -107,7 +134,9 @@ export function createApp(device: Q2Device, opts: Options) {
 
   const routes: Record<string, (req: Req, res: Res, url: URL, params: string[]) => Promise<void>> = {
     "GET /api/info": async (_req, res) => {
-      sendJson(res, 200, { root: ROOT, supportedTypes: SUPPORTED_TYPES, deviceUrl: device.baseUrl });
+      sendJson(res, 200, {
+        root: ROOT, supportedTypes: SUPPORTED_TYPES, deviceUrl: device.baseUrl, onlineArtwork: online(),
+      });
     },
 
     "GET /api/status": async (_req, res) => {
@@ -122,17 +151,26 @@ export function createApp(device: Q2Device, opts: Options) {
 
     "PUT /api/config": async (req, res) => {
       const body = await readJson(req);
-      let url: string;
-      try {
-        url = normalizeDeviceUrl(str(body.deviceUrl, "deviceUrl"));
-      } catch (err) {
-        throw new HttpError(400, "bad-address", messageOf(err));
+      if (typeof body.onlineArtwork === "boolean") {
+        opts.onlineArtwork = body.onlineArtwork;
+        saveConfig({ onlineArtwork: body.onlineArtwork });
       }
-      opts.deviceUrl = url;
-      saveConfig({ deviceUrl: url });
-      search.reset();
-      covers.invalidate([ROOT]);
-      sendJson(res, 200, { deviceUrl: url });
+      if (body.deviceUrl !== undefined) {
+        let url: string;
+        try {
+          url = normalizeDeviceUrl(str(body.deviceUrl, "deviceUrl"));
+        } catch (err) {
+          throw new HttpError(400, "bad-address", messageOf(err));
+        }
+        if (url !== opts.deviceUrl) {
+          search.reset();
+          scanner.reset();
+          covers.invalidate([ROOT]);
+        }
+        opts.deviceUrl = url;
+        saveConfig({ deviceUrl: url });
+      }
+      sendJson(res, 200, { deviceUrl: opts.deviceUrl, onlineArtwork: online() });
     },
 
     "GET /api/list": async (_req, res, url) => {
@@ -289,6 +327,89 @@ export function createApp(device: Q2Device, opts: Options) {
       }
       const job = await jobs.startMove(from, to, body.force === true);
       sendJson(res, 202, { job });
+    },
+
+    // ----------------------------------------------------------- covers
+
+    /** What an album folder is: artist/album from tags or folder names, and whether it has a cover. */
+    "GET /api/artwork/album": async (_req, res, url) => {
+      requireDevice();
+      const info = await describeAlbum(device, asFolder(str(url.searchParams.get("path"), "path")));
+      sendJson(res, 200, { album: info, online: online() });
+    },
+
+    /** Searches online for covers. Body: {artist, album, mbReleaseGroupId?, mbReleaseId?}. */
+    "POST /api/artwork/search": async (req, res) => {
+      requireOnline();
+      const body = await readJson(req);
+      const q: AlbumQuery = {
+        artist: typeof body.artist === "string" ? body.artist.trim().slice(0, 300) : "",
+        album: typeof body.album === "string" ? body.album.trim().slice(0, 300) : "",
+      };
+      const id = /^[0-9a-f-]{36}$/i;
+      if (typeof body.mbReleaseGroupId === "string" && id.test(body.mbReleaseGroupId)) q.mbReleaseGroupId = body.mbReleaseGroupId;
+      if (typeof body.mbReleaseId === "string" && id.test(body.mbReleaseId)) q.mbReleaseId = body.mbReleaseId;
+      if (isUnknown(q.album) && !q.mbReleaseGroupId && !q.mbReleaseId) {
+        throw new HttpError(400, "bad-request", "Enter the album's name to search for it.");
+      }
+      const ac = new AbortController();
+      res.on("close", () => {
+        if (!res.writableFinished) ac.abort();
+      });
+      const result = await finder.find(q, { thorough: true, signal: ac.signal });
+      sendJson(res, 200, result);
+    },
+
+    /** Proxies a cover image from an allowed host (so the page can resize it on a canvas). */
+    "GET /api/artwork/image": async (_req, res, url) => {
+      requireOnline();
+      const ac = new AbortController();
+      res.on("close", () => {
+        if (!res.writableFinished) ac.abort();
+      });
+      const img = await finder.fetchImage(str(url.searchParams.get("src"), "src"), ac.signal);
+      res.writeHead(200, {
+        "Content-Type": img.type,
+        "Content-Length": img.data.length,
+        "Cache-Control": "private, max-age=86400",
+        "X-Content-Type-Options": "nosniff",
+      });
+      res.end(img.data);
+    },
+
+    /**
+     * Saves a cover as Folder.jpg. The body is the finished JPEG (resized in the
+     * page). Refuses progressive JPEGs, which small players often can't show.
+     */
+    "PUT /api/artwork": async (req, res, url) => {
+      requireDevice();
+      const folder = asFolder(str(url.searchParams.get("folder"), "folder"));
+      if (folder === ROOT) throw new HttpError(400, "bad-request", "Covers belong in an album folder.");
+      const replace = url.searchParams.get("replace") === "1";
+      const data = await readBody(req, MAX_COVER_BYTES);
+      checkCoverJpeg(data);
+      const entries = await device.list(folder);
+      const existing = entries.find((e) => e.type === "file" && /\.(jpe?g|png)$/i.test(e.name) && !e.name.startsWith("."));
+      if (existing && !replace) {
+        throw new HttpError(409, "conflict", `This folder already has a cover image (${existing.name}).`, { existing: existing.name });
+      }
+      const entry = await device.uploadFile(folder, COVER_NAME, Readable.from([data]), data.length, { overwrite: true });
+      changed([folder]);
+      scanner.markSaved(folder);
+      sendJson(res, 201, { entry });
+    },
+
+    "GET /api/artwork/scan": async (_req, res) => sendJson(res, 200, { scan: scanner.state }),
+
+    "POST /api/artwork/scan": async (req, res) => {
+      requireDevice();
+      const body = await readJson(req);
+      sendJson(res, 202, { scan: scanner.start({ rescanCard: body.rescanCard === true }) });
+    },
+
+    "POST /api/artwork/scan/cancel": async (_req, res) => {
+      scanner.cancel();
+      sendJson(res, 200, { scan: scanner.state });
     },
 
     "GET /api/jobs": async (_req, res) => sendJson(res, 200, { jobs: jobs.list() }),

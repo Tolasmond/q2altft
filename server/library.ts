@@ -2,7 +2,7 @@
 // crawling every folder) and album cover lookup with a small memory cache.
 
 import { DeviceError, type Entry, type Q2Device } from "./device.ts";
-import { ROOT, IMAGE_TYPES, asFolder, extOf, parentOf } from "./paths.ts";
+import { ROOT, AUDIO_TYPES, IMAGE_TYPES, asFolder, extOf, parentOf } from "./paths.ts";
 
 export interface SearchStatus {
   state: "idle" | "building" | "ready" | "error";
@@ -178,6 +178,30 @@ export class SearchIndex {
         await this.crawl(nf, this.generation).catch(() => {});
       }
     }
+  }
+
+  /** Builds the index if needed and waits for it. Throws if the crawl failed. */
+  async whenReady(): Promise<void> {
+    this.ensure();
+    if (this.building) await this.building;
+    if (this.status.state !== "ready") throw new Error(this.status.error ?? "Couldn't read the card.");
+  }
+
+  /** Every folder that directly contains audio files, with whether it has an image too. */
+  albumFolders(): { folder: string; tracks: Entry[]; hasImage: boolean }[] {
+    const byFolder = new Map<string, { tracks: Entry[]; hasImage: boolean }>();
+    for (const e of this.entries.values()) {
+      if (e.type !== "file") continue;
+      const rel = e.path.slice(ROOT.length);
+      if (rel.split("/").some((seg) => seg.startsWith("."))) continue;
+      const folder = parentOf(e.path);
+      let f = byFolder.get(folder);
+      if (!f) byFolder.set(folder, (f = { tracks: [], hasImage: false }));
+      const ext = extOf(e.name);
+      if (AUDIO_TYPES.includes(ext)) f.tracks.push(e);
+      else if (IMAGE_TYPES.includes(ext)) f.hasImage = true;
+    }
+    return [...byFolder].filter(([, f]) => f.tracks.length).map(([folder, f]) => ({ folder, ...f }));
   }
 
   search(query: string, opts: { limit?: number; hidden?: boolean } = {}): { results: SearchResult[]; total: number } {

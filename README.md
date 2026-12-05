@@ -1,4 +1,4 @@
-# Q2 Transfer
+# Shanling Q2 Wireless File Transfer
 
 > **Unofficial project.** Q2 Transfer is not made, endorsed or supported by
 > Shanling. See the [disclaimer](#disclaimer).

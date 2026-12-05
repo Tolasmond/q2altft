@@ -2,7 +2,7 @@ import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { PassThrough, Readable } from "node:stream";
-import { Q2Device, DeviceError } from "../server/device.ts";
+import { Q2Device, DeviceError, Semaphore } from "../server/device.ts";
 import { startFakeDevice, type FakeDevice } from "./fake-device.ts";
 
 let fake: FakeDevice;
@@ -153,4 +153,53 @@ test("an overwrite cancelled before it reached the player keeps the original", a
 test("OPUS files are accepted, like the real player does", async () => {
   await up("/mnt/mmc/A/", "track.opus", "opus");
   assert.equal(fake.read("A/track.opus")?.toString(), "opus");
+});
+
+test("a replace the player refused before writing keeps the original", async () => {
+  fake.write("A/keep.mp3", "original");
+  fake.onUpload = () => "fail"; // hangs up without writing, as the player does on errors
+  await assert.rejects(up("/mnt/mmc/A/", "keep.mp3", "replacement", { overwrite: true }));
+  assert.equal(fake.read("A/keep.mp3")?.toString(), "original");
+});
+
+test("cancelling an upload queued behind another to the same name stops it right away", async () => {
+  const slow = new PassThrough();
+  const first = device.uploadFile("/mnt/mmc/A/", "same.mp3", slow, 10);
+  slow.write("12345");
+  await new Promise((r) => setTimeout(r, 30));
+  const ac = new AbortController();
+  const second = up("/mnt/mmc/A/", "same.mp3", "other", { overwrite: true, signal: ac.signal });
+  await new Promise((r) => setTimeout(r, 30));
+  ac.abort();
+  const t = Date.now();
+  await assert.rejects(second, (e: DeviceError) => e.code === "aborted");
+  assert.ok(Date.now() - t < 1000);
+  slow.end("67890");
+  await first;
+  assert.equal(fake.read("A/same.mp3")?.toString(), "1234567890");
+});
+
+test("the write lock hands its slot to the next task, so a newcomer can't slip in", async () => {
+  const s = new Semaphore(1);
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  let finish!: () => void;
+  const finished = new Promise<void>((r) => (finish = r));
+  let active = 0;
+  let max = 0;
+  const task = async () => {
+    active++;
+    max = Math.max(max, active);
+    await finished;
+    active--;
+  };
+  const first = s.run(() => held);
+  const waiting = s.run(task);
+  release();
+  let newcomer!: Promise<void>;
+  queueMicrotask(() => (newcomer = s.run(task)));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(max, 1);
+  finish();
+  await Promise.all([first, waiting, newcomer]);
 });

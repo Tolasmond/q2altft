@@ -1,6 +1,7 @@
 import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import { Q2Device, DeviceError } from "../server/device.ts";
 import { JobManager, UnsupportedFilesError, type JobState } from "../server/jobs.ts";
 import { startFakeDevice, type FakeDevice } from "./fake-device.ts";
@@ -218,4 +219,87 @@ test("a second move into or out of a busy location is refused", async () => {
   release();
   assert.equal((await finish(first)).status, "done");
   assert.equal(jobs.isBusy("/mnt/mmc/New/"), false);
+});
+
+test("other writes can't touch a moving folder, and moves can't start under a write", async () => {
+  fake.write("Old/01.flac", "1");
+  fake.write("Old/02.flac", "2");
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  let uploading!: () => void;
+  const started = new Promise<void>((r) => (uploading = r));
+  fake.onUpload = () => {
+    uploading();
+    return held;
+  };
+  const job = await jobs.startMove("/mnt/mmc/Old/", "/mnt/mmc/New", false);
+  await started;
+  const noop = async () => {};
+  // Replacing an already-copied file, or a source file, would be lost or kept wrongly.
+  await assert.rejects(jobs.writing(["/mnt/mmc/New/01.flac"], noop), (e: DeviceError) => e.code === "conflict");
+  await assert.rejects(jobs.writing(["/mnt/mmc/Old/02.flac"], noop), (e: DeviceError) => e.code === "conflict");
+  await jobs.writing(["/mnt/mmc/Elsewhere/x.flac"], noop); // unrelated: fine
+  release();
+  assert.equal((await finish(job)).status, "done");
+
+  // And the other way round: no move starts on a folder being written to.
+  let done!: () => void;
+  const writing = jobs.writing(["/mnt/mmc/New/03.flac"], () => new Promise<void>((r) => (done = r)));
+  await assert.rejects(jobs.startMove("/mnt/mmc/New/", "/mnt/mmc/Newer", false), (e: DeviceError) => e.code === "conflict");
+  done();
+  await writing;
+});
+
+test("a letter-case rename protects its temporary name too", async () => {
+  fake.write("queen/01.mp3", "music");
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  let stage2!: () => void;
+  const inStage2 = new Promise<void>((r) => (stage2 = r));
+  fake.onUpload = (target) => {
+    if (!target.startsWith("/mnt/mmc/Queen/")) return; // stage one goes to the temporary name
+    stage2();
+    return held;
+  };
+  const job = await jobs.startMove("/mnt/mmc/queen/", "/mnt/mmc/Queen", false);
+  await inStage2;
+  const parked = fake.names("").find((n) => n.includes(".q2altft-"));
+  assert.ok(parked, "the files are under the temporary name");
+  assert.equal(jobs.isBusy(`/mnt/mmc/${parked}/01.mp3`), true);
+  await assert.rejects(jobs.writing([`/mnt/mmc/${parked}`], async () => {}), (e: DeviceError) => e.code === "conflict");
+  release();
+  assert.equal((await finish(job)).status, "done");
+  assert.deepEqual(fake.names(""), ["Queen"]);
+});
+
+test("a move counts as busy while it's still being planned", async () => {
+  fake.write("Old/01.flac", "1");
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  let planning!: () => void;
+  const inPlanning = new Promise<void>((r) => (planning = r));
+  fake.onRequest = (_m, pathname) => {
+    if (pathname !== "/list") return;
+    fake.onRequest = null;
+    planning();
+    return held;
+  };
+  const start = jobs.startMove("/mnt/mmc/Old/", "/mnt/mmc/New", false);
+  await inPlanning;
+  assert.equal(jobs.busy, true, "the player address can't change now");
+  release();
+  assert.equal((await finish(await start)).status, "done");
+  assert.equal(jobs.busy, false);
+});
+
+test("a move that can't create its temporary folder fails cleanly", async (t) => {
+  fake.write("Old/01.flac", "1");
+  t.mock.method(fsp, "mkdtemp", async () => {
+    throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+  });
+  const s = await finish(await jobs.startMove("/mnt/mmc/Old/", "/mnt/mmc/New", false));
+  assert.equal(s.status, "failed");
+  assert.match(s.error ?? "", /temporary folder/);
+  assert.deepEqual(fake.names(""), ["Old"]);
+  assert.equal(jobs.busy, false);
 });

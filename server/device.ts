@@ -37,7 +37,11 @@ export class Semaphore {
   }
   /** Runs `fn` when a slot is free. A cancelled signal stops the wait for a slot. */
   async run<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
-    if (this.active >= this.limit) {
+    if (this.active < this.limit) {
+      this.active++;
+    } else {
+      // Woken with the releasing task's slot (it isn't freed in between, so a
+      // newcomer can't take it first).
       await new Promise<void>((resolve, reject) => {
         const onAbort = () => {
           this.queue = this.queue.filter((x) => x !== go);
@@ -52,12 +56,12 @@ export class Semaphore {
         this.queue.push(go);
       });
     }
-    this.active++;
     try {
       return await fn();
     } finally {
-      this.active--;
-      this.queue.shift()?.();
+      const next = this.queue.shift();
+      if (next) next();
+      else this.active--;
     }
   }
 }
@@ -68,18 +72,35 @@ export class Semaphore {
  */
 export class KeyedLock {
   private tails = new Map<string, Promise<void>>();
-  async run<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  /** A cancelled signal stops the wait; whoever is queued behind keeps their place. */
+  async run<T>(key: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     const prev = this.tails.get(key) ?? Promise.resolve();
     let release!: () => void;
     const mine = new Promise<void>((resolve) => (release = resolve));
     const tail = prev.then(() => mine);
     this.tails.set(key, tail);
-    await prev;
+    const done = () => {
+      release();
+      if (this.tails.get(key) === tail) this.tails.delete(key);
+    };
+    try {
+      await new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) return reject(new DeviceError("aborted", "Cancelled."));
+        const onAbort = () => reject(new DeviceError("aborted", "Cancelled."));
+        signal?.addEventListener("abort", onAbort, { once: true });
+        void prev.then(() => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        });
+      });
+    } catch (err) {
+      done();
+      throw err;
+    }
     try {
       return await fn();
     } finally {
-      release();
-      if (this.tails.get(key) === tail) this.tails.delete(key);
+      done();
     }
   }
 }
@@ -429,6 +450,7 @@ export class Q2Device {
     }
     const target = join(dir, name);
     return this.targets.run(target.toLowerCase(), async () => {
+      if (opts.signal?.aborted) throw new DeviceError("aborted", "Cancelled.");
       await this.mkdirp(dir);
       const existing = await this.stat(target);
       if (existing) {
@@ -454,7 +476,15 @@ export class Q2Device {
           await this.rawUpload(dir, name, body, size, { ...opts, onConnect: () => (touched = true) });
         }, opts.signal);
       } catch (err) {
-        if (touched) await this.removeQuietly(target);
+        if (touched) {
+          // The player may have hung up before writing anything (it reports every
+          // error that way). Keep a file that's still exactly the original;
+          // anything else is a partial upload.
+          const now = await this.stat(target).catch(() => undefined);
+          const original = existing && !caseVariant && now?.type === "file"
+            && now.size === existing.size && now.mtime === existing.mtime;
+          if (!original) await this.removeQuietly(target);
+        }
         throw err;
       }
 
@@ -468,7 +498,7 @@ export class Q2Device {
           `"${name}" arrived incomplete (${result.size} of ${size} bytes), so it was removed.`);
       }
       return result;
-    });
+    }, opts.signal);
   }
 
   async remove(path: string): Promise<void> {

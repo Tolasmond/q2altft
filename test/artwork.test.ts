@@ -97,6 +97,26 @@ test("reads ID3v2.4 frames that are unsynchronised or carry a data length", asyn
   assert.equal(info.album, "Album ÿ");
 });
 
+test("reads grouped ID3 frames", async () => {
+  // Group byte 0 followed by UTF-8 text: read naively, the group byte becomes the
+  // encoding and the real encoding byte ends up in the name ("\u0003Artist").
+  const utf8 = (t: string) => Buffer.concat([Buffer.from([3]), Buffer.from(t, "utf8")]);
+  // v2.3: grouping flag 0x20 adds a group byte before the frame's data.
+  const v23 = (id: string, data: Buffer) =>
+    Buffer.concat([Buffer.from(id), be32(data.length + 1), Buffer.from([0, 0x20, 0]), data]);
+  let body = Buffer.concat([v23("TPE1", utf8("Artist")), v23("TALB", utf8("Album"))]);
+  let tag = Buffer.concat([Buffer.from("ID3"), Buffer.from([3, 0, 0]), ss(body.length), body, Buffer.alloc(100)]);
+  assert.deepEqual(await readTrackInfo(chunked(tag), "a.mp3"), { artist: "Artist", album: "Album", embeddedArt: false });
+  // v2.4: grouping flag 0x40, together with a data length indicator.
+  const v24 = (id: string, data: Buffer) => {
+    const stored = Buffer.concat([Buffer.from([0]), ss(data.length), data]);
+    return Buffer.concat([Buffer.from(id), ss(stored.length), Buffer.from([0, 0x41]), stored]);
+  };
+  body = Buffer.concat([v24("TPE1", utf8("Artist")), v24("TALB", utf8("Album"))]);
+  tag = Buffer.concat([Buffer.from("ID3"), Buffer.from([4, 0, 0]), ss(body.length), body, Buffer.alloc(100)]);
+  assert.deepEqual(await readTrackInfo(chunked(tag), "a.mp3"), { artist: "Artist", album: "Album", embeddedArt: false });
+});
+
 test("a FLAC comment block cut off by the cap means 'unknown', not 'no art'", async () => {
   const big = flac({ album: "x".repeat(100_000), picture: fakeJpeg() });
   assert.equal((await readTrackInfo(chunked(big), "a.flac", 20_000)).embeddedArt, null);

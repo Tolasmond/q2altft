@@ -59,6 +59,31 @@ test("turning lookup off stops a running scan from going online", async () => {
   assert.equal(s.albums.filter((a) => a.status === "waiting").length, 2);
 });
 
+test("turning lookup off cancels the lookup in progress", async () => {
+  let online = true;
+  let calls = 0;
+  const finder = {
+    // Like a real lookup: only ends when its signal is cancelled.
+    find: (_q: AlbumQuery, opts: { signal?: AbortSignal }) => {
+      calls++;
+      return new Promise<FindResult>((_resolve, reject) => {
+        opts.signal?.addEventListener("abort", () => reject(new Error("Cancelled.")), { once: true });
+      });
+    },
+  } as unknown as ArtworkFinder;
+  const scanner = new CoverScanner(device, new SearchIndex(device), finder, () => online);
+  scanner.start();
+  await until(() => calls === 1, "the first lookup");
+  online = false;
+  scanner.stopLookups(); // what Settings does
+  await until(() => scanner.state.state === "done", "the scan to end");
+  const s = scanner.state;
+  assert.equal(calls, 1);
+  assert.equal(s.online, false);
+  assert.match(s.warnings.join(" "), /turned off/);
+  assert.ok(s.albums.every((a) => a.status === "waiting"));
+});
+
 test("a cancelled scan doesn't write into the next one", async () => {
   const held = deferred();
   const { finder, calls } = stubFinder(async (_q, call) => {

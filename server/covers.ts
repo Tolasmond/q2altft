@@ -108,6 +108,8 @@ export class CoverScanner {
   private finder: ArtworkFinder;
   private online: () => boolean;
   private ac: AbortController | null = null;
+  /** Cancels just the online lookups (when lookup is turned off), not the scan. */
+  private lookups = new AbortController();
   private s: ScanState = blank(false);
   private retryDelay: number;
 
@@ -150,6 +152,12 @@ export class CoverScanner {
     this.s.state = "cancelled";
     this.s.finishedAt = Date.now();
     for (const a of this.s.albums) if (a.status === "searching") a.status = "waiting";
+  }
+
+  /** Called when online lookup is turned off: stops any request in progress. */
+  stopLookups(): void {
+    this.lookups.abort();
+    this.lookups = new AbortController();
   }
 
   reset(): void {
@@ -215,17 +223,24 @@ export class CoverScanner {
       // Turning lookup off in Settings stops the scan from going online.
       const stillOnline = () => {
         if (this.online()) return true;
-        s.online = false;
-        for (const a of todo) if (a.status === "searching") a.status = "waiting";
-        s.warnings.push("Online cover lookup was turned off, so the scan stopped looking albums up.");
+        if (s.online) {
+          s.online = false;
+          for (const a of todo) if (a.status === "searching") a.status = "waiting";
+          s.warnings.push("Online cover lookup was turned off, so the scan stopped looking albums up.");
+        }
         return false;
       };
       const lookUp = async (a: ScanAlbum) => {
         a.status = "searching";
         a.error = undefined;
+        const stop = this.lookups.signal;
         try {
-          const r = await this.finder.find(a, { signal });
+          const r = await this.finder.find(a, { signal: AbortSignal.any([signal, stop]) });
           if (signal.aborted) return;
+          if (stop.aborted) {
+            a.status = "waiting"; // lookup was turned off meanwhile: ignore the answer
+            return;
+          }
           if ((a.status as ScanAlbumStatus) === "saved") return; // saved meanwhile
           a.candidates = r.candidates;
           a.status = r.candidates.length ? "found" : r.warnings.length ? "error" : "no-match";
@@ -233,6 +248,10 @@ export class CoverScanner {
         } catch (err) {
           if (signal.aborted) return;
           if ((a.status as ScanAlbumStatus) === "saved") return;
+          if (stop.aborted) {
+            a.status = "waiting";
+            return;
+          }
           a.status = "error";
           a.error = (err as Error).message;
         }
@@ -245,7 +264,7 @@ export class CoverScanner {
           await lookUp(a);
           s.done++;
         }
-        return !signal.aborted;
+        return !signal.aborted && stillOnline();
       };
       if (!(await lookUpAll(todo, "waiting"))) return this.stopped(s, signal);
       // A service that was busy often answers a little later: try those once more.

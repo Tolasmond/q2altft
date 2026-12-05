@@ -53,7 +53,62 @@ interface Plan {
   files: { rel: string; size: number }[]; // supported files to copy (relative)
   leftBehind: string[]; // relative paths of unsupported files
   caseOnly: boolean;
+  /** For a letter-case-only rename: the temporary name the files go through. */
+  mid: string | null;
   snapshot: Snapshot;
+}
+
+interface Claim {
+  paths: string[];
+  /** A move: nothing else may touch its paths. Other writes only exclude moves. */
+  exclusive: boolean;
+}
+
+const overlaps = (a: string, b: string) => isWithin(a, b) || isWithin(b, a);
+
+/**
+ * Paths in use by moves and other writes. A move claims its source, destination
+ * and temporary name for its whole life (including planning and rollback), so
+ * an upload, delete or another move can't change files under it.
+ */
+export class PathClaims {
+  private claims = new Set<Claim>();
+
+  get active(): boolean {
+    return this.claims.size > 0;
+  }
+
+  private check(paths: string[], exclusive: boolean, self?: Claim) {
+    for (const c of this.claims) {
+      if (c === self || !(exclusive || c.exclusive)) continue;
+      if (paths.some((p) => c.paths.some((q) => overlaps(p, q)))) {
+        throw new DeviceError("conflict", c.exclusive
+          ? "A move involving this location is still running. Wait for it to finish."
+          : "Files in this location are being changed right now. Wait for that to finish.");
+      }
+    }
+  }
+
+  claim(paths: string[], exclusive: boolean): Claim {
+    this.check(paths, exclusive);
+    const c = { paths: [...paths], exclusive };
+    this.claims.add(c);
+    return c;
+  }
+
+  extend(c: Claim, paths: string[]): void {
+    this.check(paths, c.exclusive, c);
+    c.paths.push(...paths);
+  }
+
+  release(c: Claim): void {
+    this.claims.delete(c);
+  }
+
+  /** Whether a move involves this path. */
+  moving(p: string): boolean {
+    return [...this.claims].some((c) => c.exclusive && c.paths.some((q) => overlaps(p, q)));
+  }
 }
 
 /** Called after a job: folders to re-read shallowly, and folders to re-read entirely. */
@@ -63,6 +118,7 @@ export class JobManager {
   private device: Q2Device;
   private jobs = new Map<string, { state: JobState; abort: AbortController }>();
   private onChange: ChangeListener;
+  private claims = new PathClaims();
 
   constructor(device: Q2Device, onChange: ChangeListener) {
     this.device = device;
@@ -77,10 +133,27 @@ export class JobManager {
     return [...this.jobs.values()].map((j) => j.state);
   }
 
-  /** Whether a running move involves this path (as its source or destination, or inside either). */
+  /** Whether a move involves this path (as its source, destination or temporary name, or inside one). */
   isBusy(p: string): boolean {
-    return [...this.jobs.values()].some((j) => j.state.status === "running"
-      && [j.state.from, j.state.to].some((q) => isWithin(p, q) || isWithin(q, p)));
+    return this.claims.moving(p);
+  }
+
+  /** Whether any move or write is in progress (the player address mustn't change then). */
+  get busy(): boolean {
+    return this.claims.active;
+  }
+
+  /**
+   * Runs a write (upload, delete, new folder, cover) that touches `paths`.
+   * Refused if a move involves any of them; moves can't start on them meanwhile.
+   */
+  async writing<T>(paths: string[], fn: () => Promise<T>): Promise<T> {
+    const claim = this.claims.claim(paths.map((p) => normalize(p)), false);
+    try {
+      return await fn();
+    } finally {
+      this.claims.release(claim);
+    }
   }
 
   cancel(id: string): boolean {
@@ -95,10 +168,24 @@ export class JobManager {
    * respect to the caller's await) for anything that can be detected up front.
    */
   async startMove(fromInput: string, toInput: string, force: boolean): Promise<JobState> {
-    const plan = await this.plan(fromInput, toInput, force);
-    // Two moves into (or out of) the same place would trip over each other.
-    if (this.isBusy(plan.from) || this.isBusy(plan.to)) {
-      throw new DeviceError("conflict", "Another move involving this location is still running. Wait for it to finish.");
+    const { from, to } = this.names(fromInput, toInput);
+    // Claimed before planning reads anything, so nothing changes under the plan.
+    let claim: Claim;
+    try {
+      claim = this.claims.claim([from, to], true);
+    } catch (err) {
+      if (this.isBusy(from) || this.isBusy(to)) {
+        throw new DeviceError("conflict", "Another move involving this location is still running. Wait for it to finish.");
+      }
+      throw err;
+    }
+    let plan: Plan;
+    try {
+      plan = await this.plan(from, to, force);
+      if (plan.mid) this.claims.extend(claim, [plan.mid]);
+    } catch (err) {
+      this.claims.release(claim);
+      throw err;
     }
     const abort = new AbortController();
     const state: JobState = {
@@ -120,7 +207,16 @@ export class JobManager {
     };
     this.jobs.set(state.id, { state, abort });
     this.prune();
-    void this.run(plan, state, abort.signal);
+    void this.run(plan, state, abort.signal, () => this.claims.release(claim))
+      .catch((err) => {
+        // run() publishes its own outcome; this is only a safety net.
+        if (state.status === "running") {
+          state.status = "failed";
+          state.error = messageOf(err);
+          state.finishedAt = Date.now();
+        }
+      })
+      .finally(() => this.claims.release(claim));
     return state;
   }
 
@@ -131,14 +227,18 @@ export class JobManager {
     }
   }
 
-  private async plan(fromInput: string, toInput: string, force: boolean): Promise<Plan> {
+  /** Checks and normalizes the two names (no device access). */
+  private names(fromInput: string, toInput: string): { from: string; to: string } {
     const from = normalize(fromInput);
     const toRaw = normalize(toInput);
     if (from === ROOT) throw new PathError("The card root can't be moved.");
     if (toRaw === ROOT) throw new PathError("Choose a name for the destination.");
     const to = join(parentOf(toRaw), validateName(baseName(toRaw)));
-
     if (from === to) throw new PathError("The new location is the same as the old one.");
+    return { from, to };
+  }
+
+  private async plan(from: string, to: string, force: boolean): Promise<Plan> {
     const src = await this.device.stat(from);
     if (!src) throw new DeviceError("not-found", `"${baseName(from)}" doesn't exist on the player.`);
 
@@ -168,7 +268,7 @@ export class JobManager {
       }
       return {
         src, from, to, folders: [], files: [{ rel: "", size: src.size ?? 0 }], leftBehind: [], caseOnly,
-        snapshot: snapshotOf([src], src.path),
+        mid: caseOnly ? midName(src, to) : null, snapshot: snapshotOf([src], src.path),
       };
     }
 
@@ -188,22 +288,28 @@ export class JobManager {
       throw new DeviceError("unsupported",
         "This folder contains files the player won't accept as uploads, so it can't be renamed by changing letter case alone. Rename it to a different name instead.");
     }
-    return { src, from, to, folders, files, leftBehind, caseOnly, snapshot: snapshotOf(tree, base) };
+    return {
+      src, from, to, folders, files, leftBehind, caseOnly, mid: caseOnly ? midName(src, to) : null,
+      snapshot: snapshotOf(tree, base),
+    };
   }
 
-  private async run(plan: Plan, state: JobState, signal: AbortSignal) {
-    const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "q2altft-"));
+  private async run(plan: Plan, state: JobState, signal: AbortSignal, releaseClaim: () => void) {
     const changed = new Set<string>([parentOf(plan.from), parentOf(plan.to)]);
     let final: JobState["status"] = "failed";
     let error: string | null = null;
+    let tmp: string | null = null;
     let parked: string | null = null; // the temporary name, once the files are only there
     try {
-      if (plan.caseOnly) {
+      try {
+        tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "q2altft-"));
+      } catch (err) {
+        throw new Error(`Couldn't create a temporary folder on this computer (${messageOf(err)}).`);
+      }
+      if (plan.mid) {
         // The card's filesystem is case-insensitive, so "abc" -> "ABC" has to go via
         // an intermediate name, otherwise the copy would land on top of the original.
-        const ext = plan.src.type === "file" ? "." + extOf(plan.src.name).toLowerCase() : "";
-        const stem = plan.src.type === "file" ? baseName(plan.to).slice(0, -ext.length) : baseName(plan.to);
-        const mid = join(parentOf(plan.to), `${stem}.q2altft-${Date.now().toString(36)}${ext}`);
+        const mid = plan.mid;
         await this.copyAndDelete(plan, plan.from, mid, state, signal, tmp, plan.snapshot);
         parked = mid;
         await this.copyAndDelete(plan, mid, plan.to, state, signal, tmp);
@@ -216,13 +322,18 @@ export class JobManager {
       final = signal.aborted ? "cancelled" : "failed";
       error = signal.aborted ? null : messageOf(err);
       if (parked) {
-        error = `${error ?? "Cancelled."} Your files are safe under the temporary name "${baseName(parked)}".`;
+        const there = await this.device.stat(parked).catch(() => null);
+        error = there
+          ? `${error ?? "Cancelled."} Your files are safe under the temporary name "${there.name}".`
+          : `${error ?? "Cancelled."} Check the folder for "${baseName(parked)}".`;
       }
     } finally {
-      await fsp.rm(tmp, { recursive: true, force: true }).catch(() => {});
+      if (tmp) await fsp.rm(tmp, { recursive: true, force: true }).catch(() => {});
       // The source folder may still exist (unsupported files left behind), so re-read it fully.
       this.onChange([...changed], plan.src.type === "folder" ? [plan.from] : []);
-      // Publish the outcome last, so anyone polling sees a fully finished job.
+      // Publish the outcome last, so anyone polling sees a fully finished job
+      // (and can start the next move on these paths straight away).
+      releaseClaim();
       state.currentFile = null;
       state.error = error;
       state.finishedAt = Date.now();
@@ -358,6 +469,13 @@ export class JobManager {
       await fsp.rm(local, { force: true }).catch(() => {});
     }
   }
+}
+
+/** A temporary name next to `to`, keeping a file's extension. */
+function midName(src: Entry, to: string): string {
+  const ext = src.type === "file" ? "." + extOf(src.name).toLowerCase() : "";
+  const stem = src.type === "file" ? baseName(to).slice(0, -ext.length) : baseName(to);
+  return join(parentOf(to), `${stem}.q2altft-${Date.now().toString(36)}${ext}`);
 }
 
 function snapshotOf(entries: Entry[], base: string): Snapshot {

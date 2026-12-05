@@ -247,6 +247,14 @@ test("while a move runs: its files can't be deleted and the player address can't
     assert.equal(del.results[0].ok, false);
     assert.match(del.results[0].error, /being moved/);
 
+    // Nor can files be uploaded into it (or its new name).
+    for (const folder of ["/mnt/mmc/Move/Me/", "/mnt/mmc/Move/Moved/"]) {
+      r = await fetch(`${base}/api/upload?folder=${q(folder)}&name=01.mp3&overwrite=1`, {
+        method: "PUT", headers: { "X-Q2altft": "1" }, body: "mine",
+      });
+      assert.equal(r.status, 409);
+    }
+
     // Refused before anything is saved, so config.json isn't touched.
     r = await fetch(`${base}/api/config`, { method: "PUT", headers: H, body: JSON.stringify({ deviceUrl: "192.168.250.250:8888" }) });
     assert.equal(r.status, 409);

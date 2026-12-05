@@ -140,9 +140,13 @@ async function readId3(r: ByteReader): Promise<TrackInfo> {
     pos = dataStart + len;
     // Frame format flags: compressed or encrypted frames can't be read here.
     const fmt = v22 ? 0 : b[dataStart - 1];
-    if (ver === 3 && fmt & 0xc0) continue;
+    if (ver === 3) {
+      if (fmt & 0xc0) continue;
+      if (fmt & 0x20) data = data.subarray(1); // group identifier
+    }
     if (ver === 4) {
       if (fmt & 0x0c) continue;
+      if (fmt & 0x40) data = data.subarray(1); // group identifier
       if (fmt & 0x01) data = data.subarray(4); // data length indicator
       if (fmt & 0x02 || flags & 0x80) data = unsync(data);
     }
